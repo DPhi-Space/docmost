@@ -4,12 +4,16 @@ import { CopyButton } from "@/components/common/copy-button";
 import { useLayoutEffect, useRef, useState } from "react";
 import { IconCheck, IconCopy } from "@tabler/icons-react";
 import classes from "./code-block.module.css";
-import { Suspense } from "react";
+import { lazy, Suspense } from "react";
 import { useTranslation } from "react-i18next";
 import { lazyWithPrefetch } from "@/lib/lazy-prefetch.ts";
 
 const MermaidView = lazyWithPrefetch(
   () => import("@/features/editor/components/code-block/mermaid-view.tsx"),
+);
+
+const D2View = lazy(
+  () => import("@/features/editor/components/code-block/d2-view.tsx"),
 );
 
 export default function CodeBlockView(props: NodeViewProps) {
@@ -107,8 +111,16 @@ export default function CodeBlockView(props: NodeViewProps) {
       <pre
         spellCheck="false"
         hidden={
+<<<<<<< HEAD
           ((language === "mermaid" && !isEditable) ||
             (language === "mermaid" && !isSelected)) &&
+=======
+          // Diagram languages (mermaid, d2) hide their source and show a
+          // rendered preview when the block is read-only or unselected.
+          (((language === "mermaid" || language === "d2") &&
+            !editor.isEditable) ||
+            ((language === "mermaid" || language === "d2") && !isSelected)) &&
+>>>>>>> 642150f83 (feat: D2 diagram rendering (client-side, modeled on Mermaid) (#5))
           node.textContent.length > 0
         }
       >
@@ -119,6 +131,12 @@ export default function CodeBlockView(props: NodeViewProps) {
       {language === "mermaid" && (
         <Suspense fallback={null}>
           <MermaidView props={props} />
+        </Suspense>
+      )}
+
+      {language === "d2" && (
+        <Suspense fallback={null}>
+          <D2View props={props} />
         </Suspense>
       )}
     </NodeViewWrapper>
