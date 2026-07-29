@@ -1,3 +1,4 @@
+import { useIsRestoring } from "@tanstack/react-query";
 import { useAtom, useSetAtom } from "jotai";
 import { currentUserAtom } from "@/features/user/atoms/current-user-atom";
 import React, { useEffect } from "react";
@@ -24,6 +25,8 @@ export function UserProvider({
   const [lastSession, setCurrentUser] = useAtom(currentUserAtom);
   const setEntitlements = useSetAtom(entitlementAtom);
   const { data, isPending, error, isError, refetch } = useCurrentUser();
+  const isRestoring = useIsRestoring();
+  const hasCachedUser = Boolean(data?.user && data?.workspace);
   const { data: entitlements } = useEntitlements();
   const { i18n, t } = useTranslation();
   const [, setSocket] = useAtom(socketAtom);
@@ -52,7 +55,9 @@ export function UserProvider({
   }, [data?.user?.id, data?.user?.workspaceId]);
 
   useEffect(() => {
-    if (isPending || isError) {
+    // `isRestoring`: don't open a socket during cache restore only to tear it
+    // down again when the real `/users/me` state settles.
+    if (isRestoring || isPending || isError) {
       return;
     }
 
@@ -72,7 +77,7 @@ export function UserProvider({
       console.log("ws disconnected");
       newSocket.disconnect();
     };
-  }, [isError, isPending]);
+  }, [isError, isPending, isRestoring]);
 
   useSyncUserTimezone(data?.user);
   useQuerySubscription();
@@ -94,14 +99,18 @@ export function UserProvider({
     }
   }, [entitlements]);
 
-  // A 401 is already redirecting to the login page.
-  if (isPending || error?.["response"]?.status === 401) return pending;
+  // Offline boot: render as soon as there is user data, whatever the request is
+  // doing. `/users/me` fails or hangs with no network, and a restored cache
+  // already holds everything the app needs.
+  if (isRestoring || isPending || error?.["response"]?.status === 401) {
+    return pending;
+  }
 
   if (isError && error?.["response"]?.status === 404) {
     return <Error404 />;
   }
 
-  if (error) {
+  if (error && !hasCachedUser) {
     return (
       <EmptyState
         icon={IconAlertTriangle}
