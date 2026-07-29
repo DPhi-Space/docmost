@@ -38,6 +38,7 @@ import clsx from "clsx";
 import { currentPageEditModeAtom } from "@/features/editor/atoms/editor-atoms.ts";
 import { EmptyPageGetStarted } from "@/features/editor/components/empty-page/empty-page-get-started";
 import { AddCoverButton } from "@/features/page-cover/components/add-cover-button.tsx";
+import { OfflineEditingBanner } from "@/features/offline/offline-editing-banner";
 
 const MemoizedTitleEditor = React.memo(TitleEditor);
 const MemoizedPageEditor = React.memo(PageEditor);
@@ -138,6 +139,7 @@ export function FullEditor({
           </Group>
         </Alert>
       )}
+      <OfflineEditingBanner pageId={pageId} />
       <div className={classes.titleArea}>
         {editable && !hasCover && (
           <div className={clsx("print-hide", classes.coverRow)}>

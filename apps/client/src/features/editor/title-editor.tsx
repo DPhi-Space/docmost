@@ -33,6 +33,9 @@ import {
   focusPageEditorStart,
   splitTitleIntoPage,
 } from "@/features/editor/title-editor.utils";
+import { Tooltip } from "@mantine/core";
+import { useOnlineStatus } from "@/features/offline/online-state";
+import { useOfflineEditingEnabled } from "@/features/offline/offline-editing-settings";
 
 export interface TitleEditorProps {
   pageId: string;
@@ -86,6 +89,21 @@ export function TitleEditor({
     }
   }, { delay: 500, flushOnUnmount: true });
 
+  /**
+   * The page title is **not** part of the Yjs document: it is saved by a
+   * debounced `POST /api/pages/update` with no optimistic write, no retry and no
+   * queue. Offline, that request simply fails and the typed title is lost
+   * without a word — a silent data loss that phase 2 would otherwise make far
+   * easier to hit, since the body of the page *is* editable offline.
+   *
+   * Until a title outbox exists, the honest behaviour is to refuse the edit and
+   * say why. Gated on the offline-editing switch so that with the switch off
+   * the title editor behaves exactly as it does on the base release.
+   */
+  const offlineEditingEnabled = useOfflineEditingEnabled();
+  const isOnline = useOnlineStatus();
+  const titleLockedOffline = offlineEditingEnabled && !isOnline;
+
   const titleEditor = useEditor({
     extensions: [
       Document.extend({
@@ -113,7 +131,7 @@ export function TitleEditor({
     onUpdate({ editor }) {
       saveTitle(editor, editor.getText());
     },
-    editable: canEditTitle,
+    editable: canEditTitle && !titleLockedOffline,
     content: title,
     textDirection: "auto",
     immediatelyRender: true,
@@ -176,11 +194,12 @@ export function TitleEditor({
     return () => clearTimeout(timer);
   }, [titleEditor]);
 
+  const titleEditable = canEditTitle && !titleLockedOffline;
   useLayoutEffect(() => {
-    if (titleEditor && !titleEditor.isDestroyed && titleEditor.isEditable !== canEditTitle) {
-      titleEditor.setEditable(canEditTitle, false);
+    if (titleEditor && !titleEditor.isDestroyed && titleEditor.isEditable !== titleEditable) {
+      titleEditor.setEditable(titleEditable, false);
     }
-  }, [titleEditor, canEditTitle]);
+  }, [titleEditor, titleEditable]);
 
   const openSearchDialog = () => {
     const event = new CustomEvent("openFindDialogFromEditor", {});
@@ -213,18 +232,35 @@ export function TitleEditor({
     }
   }
 
+  const titleContent = (
+    <EditorContent
+      editor={titleEditor}
+      onKeyDown={(event) => {
+        // First handle the search hotkey
+        getHotkeyHandler([["mod+F", openSearchDialog]])(event);
+
+        // Then handle other key events
+        handleTitleKeyDown(event);
+      }}
+    />
+  );
+
+  // Wrapped only while locked, so the rendered DOM is untouched in every other
+  // case — including with the offline-editing switch off.
   return (
     <div className="page-title">
-      <EditorContent
-        editor={titleEditor}
-        onKeyDown={(event) => {
-          // First handle the search hotkey
-          getHotkeyHandler([["mod+F", openSearchDialog]])(event);
-
-          // Then handle other key events
-          handleTitleKeyDown(event);
-        }}
-      />
+      {titleLockedOffline ? (
+        <Tooltip
+          label={t("Title editing requires a connection")}
+          position="top-start"
+          openDelay={100}
+          withArrow
+        >
+          <div>{titleContent}</div>
+        </Tooltip>
+      ) : (
+        titleContent
+      )}
     </div>
   );
 }
