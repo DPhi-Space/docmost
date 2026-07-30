@@ -16,6 +16,12 @@ export function useVerifyUserTokenQuery(
   });
 }
 
+// Exported for tests. `error.response` is undefined for transport failures.
+export function collabTokenRetry(failureCount: number, error: unknown): boolean {
+  if (isAxiosError(error) && error.response?.status === 404) return false;
+  return failureCount < 10;
+}
+
 export function useCollabToken(
   user?: Pick<IUser, "id" | "workspaceId">,
 ): UseQueryResult<ICollabToken, Error> {
@@ -36,12 +42,8 @@ export function useCollabToken(
     //refetchInterval: 12 * 60 * 60 * 1000, // 12hrs
     //refetchIntervalInBackground: true,
     refetchOnMount: true,
-    retry: (failureCount, error) => {
-      if (isAxiosError(error) && error.response?.status === 404) {
-        return false;
-      }
-      return failureCount < 10;
-    },
+    retry: (failureCount: number, error: Error) =>
+      collabTokenRetry(failureCount, error),
     retryDelay: (retryAttempt) => {
       // Exponential backoff: 5s, 10s, 20s, etc.
       return 5000 * Math.pow(2, retryAttempt - 1);
