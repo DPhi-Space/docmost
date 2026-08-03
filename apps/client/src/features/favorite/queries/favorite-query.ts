@@ -23,7 +23,7 @@ const favoritesQuery = (type?: FavoriteType, spaceId?: string) =>
       getFavorites({ type, spaceId, cursor: pageParam, limit: 15 }),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) =>
-      lastPage.meta.hasNextPage ? lastPage.meta.nextCursor : undefined,
+      lastPage?.meta?.hasNextPage ? lastPage.meta.nextCursor : undefined,
     refetchOnMount: true,
   });
 

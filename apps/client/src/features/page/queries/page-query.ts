@@ -327,7 +327,7 @@ export function useGetSidebarPagesQuery(
     queryFn: ({ pageParam }) => getSidebarPages({ ...data, cursor: pageParam, limit: 100 }),
     initialPageParam: undefined,
     getNextPageParam: (lastPage) =>
-      lastPage.meta?.nextCursor ?? undefined,
+      lastPage?.meta?.nextCursor ?? undefined,
   });
 }
 
@@ -343,7 +343,7 @@ export function useGetRootSidebarPagesQuery(
     },
     initialPageParam: undefined,
     getNextPageParam: (lastPage) =>
-      lastPage.meta?.nextCursor ?? undefined,
+      lastPage?.meta?.nextCursor ?? undefined,
   });
 }
 
@@ -376,7 +376,7 @@ const recentChangesQuery = (spaceId?: string) =>
       getRecentChanges({ spaceId, cursor: pageParam, limit: 15 }),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) =>
-      lastPage.meta.hasNextPage ? lastPage.meta.nextCursor : undefined,
+      lastPage?.meta?.hasNextPage ? lastPage.meta.nextCursor : undefined,
     refetchOnMount: true,
   });
 
@@ -396,7 +396,7 @@ const createdByQuery = ({ userId, spaceId }: CreatedByParams = {}) =>
     queryFn: ({ pageParam }) => getCreatedByPages({ userId, spaceId, cursor: pageParam, limit: 15 }),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) =>
-      lastPage.meta.hasNextPage ? lastPage.meta.nextCursor : undefined,
+      lastPage?.meta?.hasNextPage ? lastPage.meta.nextCursor : undefined,
     refetchOnMount: true,
   });
 
