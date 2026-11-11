@@ -46,6 +46,7 @@
     "@fastify/static": "11.0.0",
     "@jmondi/oauth2-server": "^4.3.7",
     "@keyv/redis": "5.1.6",
+    "@modelcontextprotocol/sdk": "1.32.1",
     "@modelcontextprotocol/server": "2.3.1",
     "@nest-lab/throttler-storage-redis": "1.2.0",
     "@nestjs-labs/nestjs-ioredis": "11.0.4",
