@@ -2632,5 +2632,7 @@
   "This group has no members.": "This group has no members.",
   "Change default value?": "Change default value?",
   "Rows without a value will get the new default. Rows that already have one won't change.": "Rows without a value will get the new default. Rows that already have one won't change.",
-  "Change default": "Change default"
+  "Change default": "Change default",
+  "Sign in with SSO": "Sign in with SSO",
+  "SSO sign-in failed. Contact your administrator if this persists.": "SSO sign-in failed. Contact your administrator if this persists."
 }

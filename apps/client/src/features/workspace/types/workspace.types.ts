@@ -128,6 +128,7 @@ export interface IPublicWorkspace {
   enforceSso: boolean;
   authProviders: IAuthProvider[];
   defaultLocale: string;
+  oidcEnabled?: boolean;
 }
 
 export interface IVersion {

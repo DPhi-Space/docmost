@@ -62,6 +62,7 @@ import { IntegrationConnectionRepo } from '../../integration/repos/integration-c
 import { WsService } from '../../../ws/ws.service';
 import { CollabAccessService } from '../../../collaboration/services/collab-access.service';
 import { WorkspaceSeatService } from './workspace-seat.service';
+import { isOidcEnabled } from '../../oidc/oidc.settings';
 
 @Injectable()
 export class WorkspaceService {
@@ -144,6 +145,7 @@ export class WorkspaceService {
     return {
       ...rest,
       defaultLocale: getWorkspaceDefaultLocale(workspace) ?? DEFAULT_LOCALE,
+      oidcEnabled: isOidcEnabled(),
     };
   }
 
@@ -1141,6 +1143,7 @@ export class WorkspaceService {
       await trx
         .deleteFrom('authAccounts')
         .where('userId', '=', userId)
+        .where('authProviderId', 'is not', null)
         .execute();
 
       await this.watcherRepo.deleteByUserAndWorkspace(userId, workspaceId, {
