@@ -1135,8 +1135,8 @@ docker compose -f docker-compose.local.yml up -d    # app on http://localhost:30
 which older Node rejects (`bad option`), so the suite hangs or fails on an older host. Run them
 under Node 26, the image's version — e.g. a `node:26` container with the repo mounted
 read-only, copied in without `node_modules`, then `pnpm install --frozen-lockfile`, build
-`@docmost/editor-ext`, `cd apps/client && npx vitest run`. Expect 0 failures (313 files /
-3947 tests at the time of writing).
+`@docmost/editor-ext`, `cd apps/client && npx vitest run`. Expect 0 failures (315 files /
+3970 tests at the time of writing).
 
 **Data-loss reproduction** (must NOT lose content): create two pages with distinct content
 (e.g. a D2 block and an Excalidraw diagram), switch rapidly back and forth many times, then
