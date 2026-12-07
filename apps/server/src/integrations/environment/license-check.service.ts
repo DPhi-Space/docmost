@@ -30,6 +30,8 @@ import { Feature } from '../../common/features';
 //     SpaceService's isPersonal option and the workspace toggle write-gate
 //     (workspace.service.ts) already ship natively; only the two endpoints the
 //     client calls were EE-only.
+//   - ANNOUNCEMENTS: native announcements backend (core/announcement) over the
+//     announcements table upstream already migrates.
 const FORK_ENABLED_FEATURES: string[] = [
   Feature.API_KEYS,
   Feature.SECURITY_SETTINGS,
@@ -39,6 +41,7 @@ const FORK_ENABLED_FEATURES: string[] = [
   Feature.TEMPLATES,
   Feature.MCP,
   Feature.PERSONAL_SPACES,
+  Feature.ANNOUNCEMENTS,
 ];
 
 @Injectable()
