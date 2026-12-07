@@ -119,21 +119,25 @@ export function normalizeAnnouncementContent(raw: unknown): {
     }
     const marks: Mark[] = [];
     for (const mark of node.marks ?? []) {
+      let normalized: Mark;
       if (
         mark?.type === 'bold' ||
         mark?.type === 'italic' ||
         mark?.type === 'underline'
       ) {
-        marks.push({ type: mark.type });
+        normalized = { type: mark.type };
       } else if (mark?.type === 'link') {
         if (!isSafeAnnouncementHref(mark.attrs?.href)) {
           throw new BadRequestException(
             'Unsupported link in announcement message',
           );
         }
-        marks.push({ type: 'link', attrs: { href: mark.attrs.href } });
+        normalized = { type: 'link', attrs: { href: mark.attrs.href } };
       } else {
         invalidContent();
+      }
+      if (!marks.some((existing) => existing.type === normalized.type)) {
+        marks.push(normalized);
       }
     }
     nodes.push(

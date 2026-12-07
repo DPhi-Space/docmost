@@ -74,6 +74,36 @@ describe('normalizeAnnouncementContent', () => {
     );
   });
 
+  it('keeps only the first mark of each type', () => {
+    const { content } = normalizeAnnouncementContent(
+      paragraph([
+        {
+          type: 'text',
+          text: 'x',
+          marks: [
+            { type: 'link', attrs: { href: 'https://a.example' } },
+            { type: 'bold' },
+            { type: 'bold' },
+            { type: 'link', attrs: { href: 'https://b.example' } },
+          ],
+        },
+      ]),
+    );
+
+    expect(content).toEqual(
+      paragraph([
+        {
+          type: 'text',
+          text: 'x',
+          marks: [
+            { type: 'link', attrs: { href: 'https://a.example' } },
+            { type: 'bold' },
+          ],
+        },
+      ]),
+    );
+  });
+
   it('refuses an unsafe link', () => {
     expect(() =>
       normalizeAnnouncementContent(
