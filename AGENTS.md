@@ -1070,6 +1070,10 @@ What the v0.98.1 rebase taught:
   outbox against `uploadFile` and diagram versions, D2 against the code-block view). Drop fork
   commits upstream has superseded (comment resolution, the title-editor fix) rather than keeping
   them alive.
+- **Check what upstream's guards expect from the fork's native replacements.** v0.98's API key
+  scopes made `JwtAuthGuard` read `user.apiKey.scopes`, which EE's key service supplies and the
+  native `ApiKeyService.validateApiKey` did not, so every API key got 403 in production
+  (fixed in `fork-v0.98.1-2`). Upstream's guard specs mock the principal, so they can't catch it.
 - **Check for committed conflict markers** (`git grep -n '^<<<<<<<\|^>>>>>>>'`). A marker in a
   `.ts` file is a TS1185 syntax error, and `tsc` then stops before type-checking anything, so a
   "clean" typecheck can be false.

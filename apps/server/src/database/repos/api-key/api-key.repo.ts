@@ -24,6 +24,7 @@ export class ApiKeyRepo {
     'workspaceId',
     'expiresAt',
     'lastUsedAt',
+    'scopes',
     'createdAt',
     'updatedAt',
     'deletedAt',

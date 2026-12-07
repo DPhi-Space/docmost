@@ -1,5 +1,9 @@
 import {
+  ArrayNotEmpty,
+  ArrayUnique,
+  IsArray,
   IsDateString,
+  IsIn,
   IsNotEmpty,
   IsOptional,
   IsString,
@@ -18,6 +22,15 @@ export class CreateApiKeyDto {
   @IsOptional()
   @IsDateString()
   expiresAt?: string;
+
+  // Without this field, the global whitelist pipe strips it and a key asked for as read-only
+  // is stored with the column default, read and write.
+  @IsOptional()
+  @IsArray()
+  @ArrayNotEmpty()
+  @ArrayUnique()
+  @IsIn(['read', 'write'], { each: true })
+  scopes?: Array<'read' | 'write'>;
 }
 
 export class UpdateApiKeyDto {
