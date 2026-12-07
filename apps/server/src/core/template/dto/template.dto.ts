@@ -1,4 +1,10 @@
-import { IsOptional, IsString, IsUUID } from 'class-validator';
+import {
+  IsDateString,
+  IsObject,
+  IsOptional,
+  IsString,
+  IsUUID,
+} from 'class-validator';
 import { PaginationOptions } from '@docmost/db/pagination/pagination-options';
 
 export class TemplateIdDto {
@@ -12,6 +18,12 @@ export class ListTemplatesDto extends PaginationOptions {
   @IsOptional()
   @IsUUID()
   spaceId?: string;
+
+  // Without a space filter, templates of archived spaces are left out except
+  // this one (the space the picker was opened from).
+  @IsOptional()
+  @IsUUID()
+  currentSpaceId?: string;
 }
 
 export class CreateTemplateDto {
@@ -48,14 +60,31 @@ export class UpdateTemplateDto {
   spaceId?: string | null;
 }
 
-export class UseTemplateDto {
+class FillTemplateDto {
   @IsUUID()
   templateId: string;
 
+  // Keyed by variable id; value types are checked by substituteTemplateVariables.
+  @IsOptional()
+  @IsObject()
+  variableValues?: Record<string, string>;
+
+  // The revision the user filled in; a newer template is refused with 409.
+  @IsOptional()
+  @IsDateString()
+  templateUpdatedAt?: string;
+}
+
+export class UseTemplateDto extends FillTemplateDto {
   @IsUUID()
   spaceId: string;
 
   @IsOptional()
   @IsUUID()
   parentPageId?: string;
+}
+
+export class ApplyTemplateDto extends FillTemplateDto {
+  @IsUUID()
+  pageId: string;
 }
