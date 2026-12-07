@@ -35,7 +35,7 @@ const realisticBundle: BundleEntryInfo[] = [
     importedCss: ["assets/index-V9vAIF2h.css"],
   }),
   chunk("assets/rolldown-runtime-aKtaBQYM.js"),
-  // The app's own lazy wrappers. They contain no node_modules/mermaid or
+  // The app's own lazy wrappers. They contain no node_modules/pele or
   // @terrastruct/d2 module of their own, so nothing marks them directly — but
   // without them the library chunks below are unreachable offline.
   chunk("assets/mermaid-view-D4yDZMas.js", {
@@ -52,7 +52,9 @@ const realisticBundle: BundleEntryInfo[] = [
   // Lazy: reachable only through dynamic import, so not in the entry closure.
   chunk("assets/chunk-Z5NKEFVG-CaRJOzfK.js", {
     imports: ["assets/mermaid-shared-AAA.js"],
-    moduleIds: ["/repo/node_modules/mermaid/dist/mermaid.core.mjs"],
+    moduleIds: [
+      "/repo/node_modules/.pnpm/pele@1.12.0/node_modules/pele/dist/esm/lazy.js",
+    ],
   }),
   chunk("assets/mermaid-shared-AAA.js", { moduleIds: ["/repo/node_modules/dagre/index.js"] }),
   chunk("assets/browser-D2tXIcaq.js", {
@@ -61,6 +63,13 @@ const realisticBundle: BundleEntryInfo[] = [
   chunk("assets/excalidraw-utils-B4z5z.js", {
     moduleIds: ["/repo/node_modules/@excalidraw/excalidraw/index.js"],
     importedCss: ["assets/excalidraw-utils-HOYK6HrD.css"],
+  }),
+  // Excalidraw's mermaid import bundles its own pele through the main entry.
+  chunk("assets/dist-DxPKepoN.js", {
+    moduleIds: [
+      "/repo/node_modules/.pnpm/@excalidraw+mermaid-to-excalidraw@3.0.0/node_modules/@excalidraw/mermaid-to-excalidraw/dist/index.js",
+      "/repo/node_modules/.pnpm/pele@1.8.0/node_modules/pele/dist/pele.js",
+    ],
   }),
   asset("assets/index-V9vAIF2h.css"),
   asset("assets/vendor-mantine-CCV.css"),
@@ -148,7 +157,7 @@ describe("buildPrecacheManifest", () => {
   });
 
   it("precaches the lazy wrappers that reach the heavy chunks", () => {
-    // Regression: caching mermaid.core but not the mermaid-view chunk that
+    // Regression: caching the mermaid library but not the mermaid-view chunk that
     // imports it makes the library unreachable — the dynamic import fails
     // offline with "Failed to fetch dynamically imported module". Observed in
     // a real offline browser run before this rule existed.
@@ -162,6 +171,10 @@ describe("buildPrecacheManifest", () => {
     expect(manifest.optional).not.toContain("/assets/excalidraw-utils-B4z5z.js");
     expect(manifest.optional).not.toContain("/assets/excalidraw-utils-HOYK6HrD.css");
     expect(manifest.optional).not.toContain("/assets/index-CmTnhK4F.js");
+  });
+
+  it("does not take Excalidraw's own pele for the mermaid renderer", () => {
+    expect(manifest.optional).not.toContain("/assets/dist-DxPKepoN.js");
   });
 
   it("leaves other lazy chunks to the runtime cache", () => {

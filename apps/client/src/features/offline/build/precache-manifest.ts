@@ -12,7 +12,7 @@
  *                activates. Keep this to the app shell.
  *  - `optional`  best effort. Warmed after activation; failures are swallowed.
  *                This is where the very large self-hosted diagram renderers
- *                (mermaid, D2) go — the D2 chunk alone inlines a multi-MB
+ *                (pele for mermaid, D2) go — the D2 chunk alone inlines a multi-MB
  *                base64 WASM binary, and an all-or-nothing precache of that
  *                size is a reliable way to end up with no offline support at
  *                all on a flaky connection.
@@ -52,8 +52,11 @@ export interface PrecacheManifest {
  * `browser-D2tXIcaq.js`) whose names carry no hint of their contents.
  */
 export const OPTIONAL_MODULE_MARKERS = [
-  // The libraries themselves.
-  "/node_modules/mermaid/",
+  // The libraries themselves. Mermaid blocks render through `pele/lazy`
+  // (`pele/dist/esm/`). Excalidraw's mermaid import pulls in its own `pele`
+  // through the main entry (`pele/dist/pele.js`), so a bare `/node_modules/pele/`
+  // would sweep Excalidraw's converter chunk in as well.
+  "/node_modules/pele/dist/esm/",
   "/node_modules/@terrastruct/d2/",
   // ...and our own lazy wrappers that import them. These are tiny chunks with
   // no library module of their own, so nothing else marks them — but without
