@@ -37,11 +37,18 @@ vi.mock("@/features/notification/hooks/use-notification-socket.ts", () => ({
   useNotificationSocket: () => {},
 }));
 vi.mock("socket.io-client", () => ({ io: () => ({ on: () => {}, disconnect: () => {} }) }));
+vi.mock("@/features/user/hooks/use-sync-user-timezone", () => ({
+  useSyncUserTimezone: () => {},
+}));
+vi.mock("@/components/ui/empty-state", () => ({
+  EmptyState: () => <div>load-error</div>,
+}));
 vi.mock("@/components/ui/error-404.tsx", () => ({
   Error404: () => <div>not-found</div>,
 }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
+    t: (key: string) => key,
     i18n: { changeLanguage: () => {}, language: "en-US", resolvedLanguage: "en-US" },
   }),
 }));
@@ -54,17 +61,22 @@ const cachedUser = {
 };
 
 /** The shape `useQuery` reports in each situation this gate has to handle. */
-const queryState = (over: Record<string, unknown>) => ({
-  data: undefined,
-  isLoading: false,
-  isError: false,
-  error: null,
-  ...over,
-});
+const queryState = (over: Record<string, unknown>) => {
+  const state = {
+    data: undefined,
+    isLoading: false,
+    isError: false,
+    error: null,
+    refetch: () => {},
+    ...over,
+  };
+  // React Query: pending means no data yet and no error.
+  return { isPending: state.data === undefined && !state.isError, ...state };
+};
 
 function renderProvider() {
   return render(
-    <UserProvider>
+    <UserProvider pending={<div>pending</div>}>
       <div>app</div>
     </UserProvider>,
   );
@@ -116,7 +128,7 @@ describe("UserProvider offline gate", () => {
     expect(screen.getByText("app")).toBeDefined();
   });
 
-  it("stays blank while the persisted cache is still being restored", () => {
+  it("shows the loading shell while the persisted cache is still being restored", () => {
     // Restoring is asynchronous and reports no data and no error, which is
     // indistinguishable from "logged out" — rendering here would flash an
     // unauthenticated app on every reload.
@@ -126,9 +138,10 @@ describe("UserProvider offline gate", () => {
     renderProvider();
 
     expect(screen.queryByText("app")).toBeNull();
+    expect(screen.getByText("pending")).toBeDefined();
   });
 
-  it("stays blank on a first-ever offline visit, with nothing cached", () => {
+  it("shows the load error on a first-ever offline visit, with nothing cached", () => {
     useCurrentUser.mockReturnValue(
       queryState({ isError: true, error: { message: "Network Error" } }),
     );
@@ -136,14 +149,16 @@ describe("UserProvider offline gate", () => {
     renderProvider();
 
     expect(screen.queryByText("app")).toBeNull();
+    expect(screen.getByText("load-error")).toBeDefined();
   });
 
-  it("stays blank while the very first /users/me is loading", () => {
+  it("shows the loading shell while the very first /users/me is loading", () => {
     useCurrentUser.mockReturnValue(queryState({ isLoading: true }));
 
     renderProvider();
 
     expect(screen.queryByText("app")).toBeNull();
+    expect(screen.getByText("pending")).toBeDefined();
   });
 
   it("still shows the 404 workspace page, cached user or not", () => {

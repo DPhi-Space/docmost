@@ -196,7 +196,15 @@ export function createDefaultUploadReplayDeps(): UploadReplayDeps {
     markUploadBlocked,
     deleteUploadRecord,
     upload: async (file, pageId, attachmentId) =>
-      uploadedInfoFromAttachment(await uploadFile(file, pageId, attachmentId)),
+      uploadedInfoFromAttachment(
+        await uploadFile(
+          file,
+          { pageId },
+          attachmentId
+            ? { type: "excalidraw", previousAttachmentId: attachmentId }
+            : undefined,
+        ),
+      ),
     attemptRewrite: attemptPendingRewrite,
     purgeCachedFile: (attachmentId) => purgeCachedAttachment(attachmentId),
     isOnline: () => true, // replaced by the manager wiring's reachability check

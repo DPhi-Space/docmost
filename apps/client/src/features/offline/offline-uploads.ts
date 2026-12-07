@@ -141,8 +141,10 @@ export async function saveExcalidrawOrQueue(
     try {
       const attachment = await uploadFile(
         input.file,
-        input.pageId,
-        idIsPlaceholder ? undefined : attachmentId,
+        { pageId: input.pageId },
+        idIsPlaceholder || !attachmentId
+          ? undefined
+          : { type: "excalidraw", previousAttachmentId: attachmentId },
       );
       if (queued) {
         await deleteUploadRecord(queued.attachmentId);
@@ -162,7 +164,9 @@ export async function saveExcalidrawOrQueue(
       // the server must never be sent again. See `isMissingOverwriteTarget`;
       // every other refusal falls through and is reported.
       if (attachmentId && !idIsPlaceholder && isMissingOverwriteTarget(error)) {
-        const attachment = await uploadFile(input.file, input.pageId);
+        const attachment = await uploadFile(input.file, {
+          pageId: input.pageId,
+        });
         if (queued) {
           await deleteUploadRecord(queued.attachmentId);
           void publishUploadOutboxState();

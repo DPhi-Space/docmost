@@ -522,7 +522,7 @@ function CollabPageEditor({
   // toggling the preference never rebuilds the extension array (which would
   // recreate the collaborative editor).
   const vimModeEnabled =
-    (currentUser?.user?.settings?.preferences?.vimMode ?? false) &&
+    (user?.settings?.preferences?.vimMode ?? false) &&
     isVimSupportedDevice();
 
   useEffect(() => {

@@ -224,12 +224,14 @@ export const handlePaste = (
     event.preventDefault();
     // Offline (switch on, server unreachable): queue instead of uploading.
     // Returns false in every other session; see features/offline.
+    // Only page uploads are queued; templates have no offline path.
     if (
+      "pageId" in uploadTarget &&
       queueMediaFilesOffline(
         editor,
         [...event.clipboardData.files],
         editor.state.selection.from,
-        pageId,
+        uploadTarget.pageId,
       )
     ) {
       return true;
@@ -391,12 +393,14 @@ export const handleFileDrop = (
       left: event.clientX,
       top: event.clientY,
     })?.pos;
+    // Only page uploads are queued; templates have no offline path.
     if (
+      "pageId" in uploadTarget &&
       queueMediaFilesOffline(
         editor,
         [...event.dataTransfer.files],
         dropPos ?? editor.state.selection.from,
-        pageId,
+        uploadTarget.pageId,
       )
     ) {
       return true;
