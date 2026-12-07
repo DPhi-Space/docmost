@@ -20,12 +20,16 @@ describe('PersonalSpaceService', () => {
 
   function buildService(overrides?: {
     existingPersonalSpace?: any;
+    trashedPersonalSpace?: any;
     takenSlugs?: string[];
   }) {
     const spaceRepo = {
       findPersonalSpace: jest
         .fn()
         .mockResolvedValue(overrides?.existingPersonalSpace),
+      findTrashedPersonalSpace: jest
+        .fn()
+        .mockResolvedValue(overrides?.trashedPersonalSpace),
       slugExists: jest
         .fn()
         .mockImplementation(async (slug: string) =>
@@ -82,6 +86,17 @@ describe('PersonalSpaceService', () => {
       await expect(
         service.create(user, enabledWorkspace, {}),
       ).rejects.toThrow(BadRequestException);
+      expect(spaceService.createSpace).not.toHaveBeenCalled();
+    });
+
+    it('refuses while the user\'s personal space is in the trash', async () => {
+      const { service, spaceService } = buildService({
+        trashedPersonalSpace: { id: 'space-trashed', deletedAt: new Date() },
+      });
+
+      await expect(
+        service.create(user, enabledWorkspace, {}),
+      ).rejects.toThrow(/in the trash/);
       expect(spaceService.createSpace).not.toHaveBeenCalled();
     });
 
