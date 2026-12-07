@@ -46,7 +46,7 @@ export class ApiKeyService {
       creatorId: user.id,
       workspaceId,
       expiresAt,
-      ...(dto.scopes && { scopes: JSON.stringify(dto.scopes) }),
+      ...(dto.scopes && { scopes: dto.scopes }),
     });
 
     // The API key is a self-contained JWT signed with the app secret. It is

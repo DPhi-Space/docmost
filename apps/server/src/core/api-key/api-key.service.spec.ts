@@ -215,7 +215,7 @@ describe('ApiKeyService.create', () => {
       dto: { name: 'ro', scopes: ['read'] },
     });
     expect(apiKeyRepo.insertApiKey).toHaveBeenCalledWith(
-      expect.objectContaining({ scopes: JSON.stringify(['read']) }),
+      expect.objectContaining({ scopes: ['read'] }),
     );
   });
 
