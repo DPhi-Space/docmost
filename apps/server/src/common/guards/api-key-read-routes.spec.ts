@@ -6,6 +6,7 @@ const READ_ROUTES = [
   'POST /attachments/diagram-history',
   'POST /comments',
   'POST /comments/info',
+  'POST /docx-export',
   'POST /favorites',
   'POST /favorites/ids',
   'POST /file-tasks',

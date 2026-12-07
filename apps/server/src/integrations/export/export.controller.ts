@@ -11,7 +11,11 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ExportService } from './export.service';
-import { ExportPageDto, ExportSpaceDto } from './dto/export-dto';
+import {
+  ExportPageDocxDto,
+  ExportPageDto,
+  ExportSpaceDto,
+} from './dto/export-dto';
 import { AuthUser } from '../../common/decorators/auth-user.decorator';
 import { User } from '@docmost/db/types/entity.types';
 import SpaceAbilityFactory from '../../core/casl/abilities/space-ability.factory';
@@ -119,6 +123,58 @@ export class ExportController {
 
       res.send(result.stream);
     }
+  }
+
+  @ApiKeyScope('read')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @Post('docx-export')
+  async exportPageDocx(
+    @Body() dto: ExportPageDocxDto,
+    @AuthUser() user: User,
+    @Res() res: FastifyReply,
+  ) {
+    const page = await this.pageRepo.findById(dto.pageId, {
+      includeContent: true,
+    });
+
+    if (!page || page.deletedAt) {
+      throw new NotFoundException('Page not found');
+    }
+
+    await this.pageAccessService.validateCanView(page, user);
+    await this.pageAccessService.validateCanExport(
+      page.spaceId,
+      page.workspaceId,
+    );
+
+    const content = await this.exportService.exportPageDocx(page, user.id);
+
+    this.auditService.log({
+      event: AuditEvent.PAGE_EXPORTED,
+      resourceType: AuditResource.PAGE,
+      resourceId: page.id,
+      spaceId: page.spaceId,
+      metadata: {
+        title: getPageTitle(page.title),
+        format: 'docx',
+        includeChildren: false,
+        includeAttachments: false,
+        spaceId: page.spaceId,
+      },
+    });
+
+    const fileName =
+      sanitizeFileName(page.title || 'untitled', { preserveSpaces: true }) +
+      '.docx';
+
+    res.headers({
+      'Content-Type': getMimeType(fileName),
+      'Content-Disposition':
+        'attachment; filename="' + encodeURIComponent(fileName) + '"',
+    });
+
+    res.send(content);
   }
 
   @ApiKeyScope('read')

@@ -32,6 +32,7 @@ import { Feature } from '../../common/features';
 //     client calls were EE-only.
 //   - EXPORT_CONTROLS: the workspace/space "disable export" toggles; stored
 //     and enforced natively (page-access.service validateCanExport).
+//   - DOCX_EXPORT: native POST /docx-export (integrations/export).
 const FORK_ENABLED_FEATURES: string[] = [
   Feature.API_KEYS,
   Feature.SECURITY_SETTINGS,
@@ -42,6 +43,7 @@ const FORK_ENABLED_FEATURES: string[] = [
   Feature.MCP,
   Feature.PERSONAL_SPACES,
   Feature.EXPORT_CONTROLS,
+  Feature.DOCX_EXPORT,
 ];
 
 @Injectable()
