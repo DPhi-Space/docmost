@@ -9,9 +9,12 @@ import { WorkspaceRepo } from '@docmost/db/repos/workspace/workspace.repo';
 import { TokenService } from '../auth/services/token.service';
 import { JwtApiKeyPayload } from '../auth/dto/jwt-payload';
 import { PaginationOptions } from '@docmost/db/pagination/pagination-options';
-import { ApiKey, User, Workspace } from '@docmost/db/types/entity.types';
+import { User, Workspace } from '@docmost/db/types/entity.types';
 import { isUserDisabled } from '../../common/helpers';
-import { CreateApiKeyDto } from './dto/api-key.dto';
+import { ApiKeyScopeName, CreateApiKeyDto } from './dto/api-key.dto';
+import { addYears } from 'date-fns';
+
+const MAX_EXPIRY_YEARS = 3;
 
 @Injectable()
 export class ApiKeyService {
@@ -29,24 +32,31 @@ export class ApiKeyService {
   }) {
     const { user, workspaceId, dto } = opts;
 
-    let expiresAt: Date | null = null;
-    let expiresIn: number | undefined;
-
-    if (dto.expiresAt) {
-      expiresAt = new Date(dto.expiresAt);
-      const seconds = Math.floor((expiresAt.getTime() - Date.now()) / 1000);
-      if (Number.isNaN(seconds) || seconds <= 0) {
-        throw new BadRequestException('expiresAt must be a future date');
-      }
-      expiresIn = seconds;
+    const expiresAt = new Date(dto.expiresAt);
+    const expiresIn = Math.floor((expiresAt.getTime() - Date.now()) / 1000);
+    if (Number.isNaN(expiresIn) || expiresIn <= 0) {
+      throw new BadRequestException('expiresAt must be a future date');
     }
+    if (expiresAt > addYears(new Date(), MAX_EXPIRY_YEARS)) {
+      throw new BadRequestException(
+        `expiresAt must be within ${MAX_EXPIRY_YEARS} years`,
+      );
+    }
+
+    // JwtAuthGuard lets a write scope through everywhere, so write implies read.
+    const scopes: ApiKeyScopeName[] =
+      !dto.scopes || dto.scopes.includes('write')
+        ? ['read', 'write']
+        : ['read'];
 
     const apiKey = await this.apiKeyRepo.insertApiKey({
       name: dto.name,
       creatorId: user.id,
       workspaceId,
       expiresAt,
-      ...(dto.scopes && { scopes: dto.scopes }),
+      // postgres.js serializes the array as jsonb itself; JSON.stringify here
+      // would store a jsonb string.
+      scopes,
     });
 
     // The API key is a self-contained JWT signed with the app secret. It is
@@ -78,13 +88,14 @@ export class ApiKeyService {
   }
 
   /**
-   * Resolves an API-key JWT payload into the authenticated principal.
-   * Mirrors the contract that jwt.strategy expects for access tokens:
-   * it returns `{ user, workspace, apiKey }` on success, or throws Unauthorized.
+   * Resolves an API-key JWT payload into the authenticated principal, or throws
+   * Unauthorized. JwtAuthGuard reads the key's scopes from `apiKey.scopes`.
    */
-  async validateApiKey(
-    payload: JwtApiKeyPayload,
-  ): Promise<{ user: User; workspace: Workspace; apiKey: ApiKey }> {
+  async validateApiKey(payload: JwtApiKeyPayload): Promise<{
+    user: User;
+    workspace: Workspace;
+    apiKey: { id: string; scopes: string[] };
+  }> {
     const apiKey = await this.apiKeyRepo.findById(payload.apiKeyId);
 
     // Missing or revoked (soft-deleted) keys are rejected.
@@ -114,7 +125,10 @@ export class ApiKeyService {
 
     await this.apiKeyRepo.updateLastUsed(apiKey.id);
 
-    // JwtAuthGuard reads apiKey.scopes to decide what the key may do.
-    return { user, workspace, apiKey };
+    const scopes = Array.isArray(apiKey.scopes)
+      ? apiKey.scopes.filter((s): s is string => typeof s === 'string')
+      : [];
+
+    return { user, workspace, apiKey: { id: apiKey.id, scopes } };
   }
 }

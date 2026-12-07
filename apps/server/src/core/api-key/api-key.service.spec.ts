@@ -1,7 +1,6 @@
-import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, UnauthorizedException } from '@nestjs/common';
 import { ApiKeyService } from './api-key.service';
 import { JwtApiKeyPayload, JwtType } from '../auth/dto/jwt-payload';
-import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 
 describe('ApiKeyService.validateApiKey', () => {
   const workspaceId = 'ws-1';
@@ -41,10 +40,10 @@ describe('ApiKeyService.validateApiKey', () => {
     creatorId: userId,
     deletedAt: null,
     expiresAt: null,
-    scopes: ['read', 'write'],
+    scopes: ['read'],
   };
 
-  it('returns { user, workspace, apiKey } for a valid key and bumps last_used_at', async () => {
+  it('returns the user, workspace and key scopes for a valid key and bumps last_used_at', async () => {
     const apiKeyRepo = {
       findById: jest.fn().mockResolvedValue({ ...validRow }),
       updateLastUsed: jest.fn().mockResolvedValue(undefined),
@@ -53,7 +52,11 @@ describe('ApiKeyService.validateApiKey', () => {
 
     const result = await service.validateApiKey(payload);
 
-    expect(result).toEqual({ user, workspace, apiKey: validRow });
+    expect(result).toEqual({
+      user,
+      workspace,
+      apiKey: { id: apiKeyId, scopes: ['read'] },
+    });
     expect(apiKeyRepo.updateLastUsed).toHaveBeenCalledWith(apiKeyId);
   });
 
@@ -132,68 +135,28 @@ describe('ApiKeyService.validateApiKey', () => {
     );
     expect(apiKeyRepo.updateLastUsed).not.toHaveBeenCalled();
   });
-});
 
-describe('API key scopes through JwtAuthGuard', () => {
-  const workspaceId = 'ws-1';
-  const payload: JwtApiKeyPayload = {
-    sub: 'user-1',
-    workspaceId,
-    apiKeyId: 'key-1',
-    type: JwtType.API_KEY,
-  };
+  it('reports no scopes for a malformed scopes column', async () => {
+    const apiKeyRepo = {
+      findById: jest.fn().mockResolvedValue({ ...validRow, scopes: 'write' }),
+      updateLastUsed: jest.fn(),
+    };
+    const { service } = buildService(apiKeyRepo);
 
-  async function principal(scopes: string[]) {
-    const service = new ApiKeyService(
-      {
-        findById: jest.fn().mockResolvedValue({
-          id: 'key-1',
-          workspaceId,
-          deletedAt: null,
-          expiresAt: null,
-          scopes,
-        }),
-        updateLastUsed: jest.fn(),
-      } as any,
-      { findById: jest.fn().mockResolvedValue({ id: 'user-1' }) } as any,
-      { findById: jest.fn().mockResolvedValue({ id: workspaceId }) } as any,
-      {} as any,
-    );
-    return { ...(await service.validateApiKey(payload)), authType: JwtType.API_KEY };
-  }
+    const result = await service.validateApiKey(payload);
 
-  function guardFor(routeScope?: 'read') {
-    const reflector = {
-      get: jest.fn(() => routeScope),
-      getAllAndOverride: jest.fn(() => undefined),
-    } as any;
-    const guard = new JwtAuthGuard(reflector, {
-      isCloud: () => false,
-    } as any);
-    const ctx = { getHandler: () => ({}), getClass: () => ({}) } as any;
-    return (user: any) => guard.handleRequest(null, user, null, ctx);
-  }
-
-  it('lets a read and write key reach a write route', async () => {
-    const user = await principal(['read', 'write']);
-    expect(guardFor()(user)).toBe(user);
-  });
-
-  it('lets a read-only key reach a read route', async () => {
-    const user = await principal(['read']);
-    expect(guardFor('read')(user)).toBe(user);
-  });
-
-  it('refuses a read-only key on a write route', async () => {
-    const user = await principal(['read']);
-    expect(() => guardFor()(user)).toThrow(ForbiddenException);
+    expect(result.apiKey.scopes).toEqual([]);
   });
 });
 
 describe('ApiKeyService.create', () => {
-  function build() {
+  const user = { id: 'user-1' } as any;
+  const inDays = (days: number) =>
+    new Date(Date.now() + days * 86_400_000).toISOString();
+
+  function buildService() {
     const apiKeyRepo = {
-      insertApiKey: jest.fn().mockResolvedValue({ id: 'key-1' }),
+      insertApiKey: jest.fn(async (row: any) => ({ id: 'key-1', ...row })),
     };
     const tokenService = {
       generateApiToken: jest.fn().mockResolvedValue('token'),
@@ -207,25 +170,39 @@ describe('ApiKeyService.create', () => {
     return { service, apiKeyRepo };
   }
 
-  it('stores the requested scopes', async () => {
-    const { service, apiKeyRepo } = build();
+  it.each([
+    [['read'], ['read']],
+    [
+      ['read', 'write'],
+      ['read', 'write'],
+    ],
+    [['write'], ['read', 'write']],
+    [undefined, ['read', 'write']],
+  ])('stores requested scopes %j as %j', async (requested, stored) => {
+    const { service, apiKeyRepo } = buildService();
+
     await service.create({
-      user: { id: 'user-1' } as any,
+      user,
       workspaceId: 'ws-1',
-      dto: { name: 'ro', scopes: ['read'] },
+      dto: { name: 'k', expiresAt: inDays(30), scopes: requested as any },
     });
-    expect(apiKeyRepo.insertApiKey).toHaveBeenCalledWith(
-      expect.objectContaining({ scopes: ['read'] }),
-    );
+
+    expect(apiKeyRepo.insertApiKey.mock.calls[0][0].scopes).toEqual(stored);
   });
 
-  it('leaves scopes to the column default when none are requested', async () => {
-    const { service, apiKeyRepo } = build();
-    await service.create({
-      user: { id: 'user-1' } as any,
-      workspaceId: 'ws-1',
-      dto: { name: 'rw' },
-    });
-    expect(apiKeyRepo.insertApiKey.mock.calls[0][0]).not.toHaveProperty('scopes');
+  it.each([
+    ['in the past', -1],
+    ['more than three years ahead', 3 * 366],
+  ])('rejects an expiry %s', async (_label, days) => {
+    const { service, apiKeyRepo } = buildService();
+
+    await expect(
+      service.create({
+        user,
+        workspaceId: 'ws-1',
+        dto: { name: 'k', expiresAt: inDays(days) },
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(apiKeyRepo.insertApiKey).not.toHaveBeenCalled();
   });
 });

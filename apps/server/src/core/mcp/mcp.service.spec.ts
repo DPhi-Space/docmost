@@ -65,6 +65,20 @@ describe('McpService authorization boundary', () => {
     workspaceId,
     isLocked: true,
   };
+  // A page-level restriction the user is not part of: hidden despite space read.
+  const restrictedPageInX = {
+    id: 'page-restricted',
+    slugId: 'slug-restricted',
+    spaceId: spaceX,
+    workspaceId,
+  };
+  const trashedPageInX = {
+    id: 'page-trashed',
+    slugId: 'slug-trashed',
+    spaceId: spaceX,
+    workspaceId,
+    deletedAt: new Date(),
+  };
 
   // Ability that grants read (member of the space).
   const memberAbility = {
@@ -85,6 +99,8 @@ describe('McpService authorization boundary', () => {
       [pageInOtherWorkspace.id]: pageInOtherWorkspace,
       [readOnlyPageInX.id]: readOnlyPageInX,
       [lockedPageInX.id]: lockedPageInX,
+      [restrictedPageInX.id]: restrictedPageInX,
+      [trashedPageInX.id]: trashedPageInX,
     };
 
     // Real SpaceAbilityFactory throws NotFoundException for a non-member; only
@@ -144,8 +160,20 @@ describe('McpService authorization boundary', () => {
     // Mirrors the real PageAccessService: a non-member space blows up the way
     // SpaceAbilityFactory does, and the lock / page-level restriction both
     // surface as a plain edit denial (the lock is folded into canUserEditPage).
-    const nonEditable = new Set([readOnlyPageInX.id, lockedPageInX.id]);
+    const nonEditable = new Set([
+      readOnlyPageInX.id,
+      lockedPageInX.id,
+      restrictedPageInX.id,
+    ]);
     const pageAccessService = {
+      validateCanView: jest.fn(async (page: any) => {
+        if (page.spaceId !== spaceX) {
+          throw new NotFoundException('Space permissions not found');
+        }
+        if (page.id === restrictedPageInX.id) {
+          throw new ForbiddenException();
+        }
+      }),
       validateCanEdit: jest.fn(async (page: any) => {
         if (page.spaceId !== spaceX) {
           throw new NotFoundException('Space permissions not found');
@@ -238,6 +266,20 @@ describe('McpService authorization boundary', () => {
         service.getPage(userA, workspace, 'does-not-exist'),
       ).rejects.toBeInstanceOf(NotFoundException);
     });
+
+    it('rejects a page hidden by a page-level restriction', async () => {
+      const { service } = build();
+      await expect(
+        service.getPage(userA, workspace, restrictedPageInX.id),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+    });
+
+    it('reports a trashed page as not found', async () => {
+      const { service } = build();
+      await expect(
+        service.getPage(userA, workspace, trashedPageInX.id),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
   });
 
   describe('get_space', () => {
@@ -327,6 +369,14 @@ describe('McpService authorization boundary', () => {
       expect(commentService.findByPageId).not.toHaveBeenCalled();
     });
 
+    it('rejects comments on a page hidden by a page-level restriction', async () => {
+      const { service, commentService } = build();
+      await expect(
+        service.getComments(userA, workspace, restrictedPageInX.id),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(commentService.findByPageId).not.toHaveBeenCalled();
+    });
+
     it('returns comments on an accessible page', async () => {
       const { service, commentService } = build();
       await service.getComments(userA, workspace, pageInX.id);
@@ -387,6 +437,101 @@ describe('McpService authorization boundary', () => {
       await expect(
         service.deletePage(userA, workspace, { pageId: pageInX.id }),
       ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(pageService.removePage).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('API key scopes', () => {
+    const writeTools = ['create_page', 'update_page', 'delete_page'];
+    const toolNames = (server: any) => Object.keys(server._registeredTools);
+
+    it.each([
+      ['a read-only key', ['read'], false],
+      ['a key with no scopes', [], false],
+      ['a read and write key', ['read', 'write'], true],
+      ['a session (no key)', undefined, true],
+    ])('%s gets the write tools: %s', (_label, apiKeyScopes, expected) => {
+      const { service } = build();
+      const tools = toolNames(
+        service.buildServer({
+          user: userA,
+          workspace: writeWorkspace,
+          apiKeyScopes,
+        }),
+      );
+      expect(tools).toContain('get_page');
+      for (const tool of writeTools) {
+        expect(tools.includes(tool)).toBe(expected);
+      }
+    });
+
+    it('withholds the write tools from a read and write key when the switch is off', () => {
+      const { service } = build();
+      const tools = toolNames(
+        service.buildServer({
+          user: userA,
+          workspace,
+          apiKeyScopes: ['read', 'write'],
+        }),
+      );
+      for (const tool of writeTools) {
+        expect(tools).not.toContain(tool);
+      }
+    });
+
+    it('refuses every write method for a read-only key', async () => {
+      const { service, pageService } = build();
+      const scopes = ['read'];
+      await expect(
+        service.createPage(userA, writeWorkspace, { spaceId: spaceX }, scopes),
+      ).rejects.toThrow('This API key is read-only');
+      await expect(
+        service.updatePage(
+          userA,
+          writeWorkspace,
+          { pageId: pageInX.id, title: 'x' },
+          scopes,
+        ),
+      ).rejects.toThrow('This API key is read-only');
+      await expect(
+        service.deletePage(userA, writeWorkspace, { pageId: pageInX.id }, scopes),
+      ).rejects.toThrow('This API key is read-only');
+      expect(pageService.create).not.toHaveBeenCalled();
+      expect(pageService.update).not.toHaveBeenCalled();
+      expect(pageService.removePage).not.toHaveBeenCalled();
+    });
+
+    it('lets a read and write key write', async () => {
+      const { service, pageService } = build();
+      await service.updatePage(
+        userA,
+        writeWorkspace,
+        { pageId: pageInX.id, title: 'x' },
+        ['read', 'write'],
+      );
+      expect(pageService.update).toHaveBeenCalled();
+    });
+  });
+
+  describe('trashed pages', () => {
+    it('refuses to update a trashed page', async () => {
+      const { service, pageService } = build();
+      await expect(
+        service.updatePage(userA, writeWorkspace, {
+          pageId: trashedPageInX.id,
+          title: 'x',
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+      expect(pageService.update).not.toHaveBeenCalled();
+    });
+
+    it('refuses to trash a page again', async () => {
+      const { service, pageService } = build();
+      await expect(
+        service.deletePage(userA, writeWorkspace, {
+          pageId: trashedPageInX.id,
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
       expect(pageService.removePage).not.toHaveBeenCalled();
     });
   });

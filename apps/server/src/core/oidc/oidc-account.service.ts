@@ -153,7 +153,10 @@ export async function resolveOidcUser(
   }
 
   validateAllowedEmail(identity.email, workspace);
-  const invitation = await store.findInvitation(identity.email);
+  // Same expiry rule as WorkspaceInvitationService; an expired invitation is
+  // left in place for an admin to resend, as upstream does.
+  const found = await store.findInvitation(identity.email);
+  const invitation = found && found.expiresAt >= new Date() ? found : null;
   const user = await store.createUser({
     email: identity.email,
     name: identity.name,

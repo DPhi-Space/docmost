@@ -30,6 +30,13 @@ import { Feature } from '../../common/features';
 //     SpaceService's isPersonal option and the workspace toggle write-gate
 //     (workspace.service.ts) already ship natively; only the two endpoints the
 //     client calls were EE-only.
+//   - EXPORT_CONTROLS: the workspace/space "disable export" toggles; stored
+//     and enforced natively (page-access.service validateCanExport).
+//   - DOCX_EXPORT: native POST /docx-export (integrations/export).
+//   - ACCESS_OVERVIEW: native admin-only access overview endpoints
+//     (core/access-overview) over upstream's existing repo queries.
+//   - ANNOUNCEMENTS: native announcements backend (core/announcement) over the
+//     announcements table upstream already migrates.
 const FORK_ENABLED_FEATURES: string[] = [
   Feature.API_KEYS,
   Feature.SECURITY_SETTINGS,
@@ -39,6 +46,10 @@ const FORK_ENABLED_FEATURES: string[] = [
   Feature.TEMPLATES,
   Feature.MCP,
   Feature.PERSONAL_SPACES,
+  Feature.EXPORT_CONTROLS,
+  Feature.DOCX_EXPORT,
+  Feature.ACCESS_OVERVIEW,
+  Feature.ANNOUNCEMENTS,
 ];
 
 @Injectable()

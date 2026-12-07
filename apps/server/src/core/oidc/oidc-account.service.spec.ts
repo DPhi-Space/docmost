@@ -290,6 +290,7 @@ describe('resolveOidcUser', () => {
         role: 'admin',
         groupIds: ['g-eng'],
         invitedById: 'owner-1',
+        expiresAt: new Date(Date.now() + 60_000),
       });
 
       const result = await resolveOidcUser(store, workspace, identity());
@@ -299,6 +300,26 @@ describe('resolveOidcUser', () => {
       expect(result.user.role).toBe('admin');
       expect((result.user as any).groups).toEqual(['default', 'g-eng']);
       expect(store.invitations).toHaveLength(0);
+    });
+
+    it('ignores an expired invitation: plain member, invitation left in place', async () => {
+      store.invitations.push({
+        id: 'inv-1',
+        email: 'alice@example.com',
+        role: 'admin',
+        groupIds: ['g-eng'],
+        invitedById: 'owner-1',
+        expiresAt: new Date(Date.now() - 60_000),
+      });
+
+      const result = await resolveOidcUser(store, workspace, identity());
+
+      expect(result.created).toBe(true);
+      expect(result.invitationId).toBeNull();
+      expect(result.user.role).toBe('member');
+      expect((result.user as any).groups).toEqual(['default']);
+      expect(store.createdWith[0]).toMatchObject({ invitation: null });
+      expect(store.invitations).toHaveLength(1);
     });
 
     it('enforces the workspace email domains', async () => {

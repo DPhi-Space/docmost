@@ -28,12 +28,6 @@ import {
   postInChunks,
 } from '../../../test/multipart.helper';
 
-jest.mock(
-  '../../ee/template/services/template-access.service',
-  () => ({ TemplateAccessService: class TemplateAccessService {} }),
-  { virtual: true },
-);
-
 const USER = { id: 'user-id' };
 const WORKSPACE = { id: 'workspace-id', hostname: 'docs' };
 const PAGE_ID = 'page-id';
@@ -184,7 +178,6 @@ describe.each([
     validateCanEdit: jest.fn(),
     validateCanView: jest.fn(),
   };
-  const moduleRef = { get: jest.fn(() => templateAccessService) };
   let controllerRef: AttachmentController;
 
   const postFile = (
@@ -248,7 +241,7 @@ describe.each([
       auditService as any,
       templateRepo as any,
       spaceMemberRepo as any,
-      moduleRef as any,
+      templateAccessService as any,
       {} as any,
       draftService as any,
     );
@@ -652,11 +645,6 @@ describe.each([
         TEMPLATE_ID,
         USER,
         WORKSPACE,
-      );
-      expect(moduleRef.get).toHaveBeenCalledWith(
-        jest.requireMock('../../ee/template/services/template-access.service')
-          .TemplateAccessService,
-        { strict: false },
       );
       const row = attachmentRepo.insertAttachment.mock.calls[0][0];
       expect(row).toEqual(

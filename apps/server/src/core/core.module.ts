@@ -31,6 +31,8 @@ import { SessionModule } from './session/session.module';
 import { TemplateModule } from './template/template.module';
 import { ClsMiddleware } from 'nestjs-cls';
 import { OidcModule } from './oidc/oidc.module';
+import { AccessOverviewModule } from './access-overview/access-overview.module';
+import { AnnouncementModule } from './announcement/announcement.module';
 
 @Module({
   imports: [
@@ -58,6 +60,8 @@ import { OidcModule } from './oidc/oidc.module';
     SessionModule,
     TemplateModule,
     OidcModule,
+    AccessOverviewModule,
+    AnnouncementModule,
   ],
 })
 export class CoreModule implements NestModule {

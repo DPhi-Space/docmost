@@ -9,22 +9,22 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { ApiKeyScope } from '../../common/decorators/api-key-scope.decorator';
 import { AuthUser } from '../../common/decorators/auth-user.decorator';
 import { AuthWorkspace } from '../../common/decorators/auth-workspace.decorator';
 import { Template, User, Workspace } from '@docmost/db/types/entity.types';
 import { TemplateRepo } from '@docmost/db/repos/template/template.repo';
 import { TemplateService } from './services/template.service';
+import { TemplateAccessService } from './services/template-access.service';
+import { PageRepo } from '@docmost/db/repos/page/page.repo';
+import { PageAccessService } from '../page/page-access/page-access.service';
 import SpaceAbilityFactory from '../casl/abilities/space-ability.factory';
-import WorkspaceAbilityFactory from '../casl/abilities/workspace-ability.factory';
 import {
   SpaceCaslAction,
   SpaceCaslSubject,
 } from '../casl/interfaces/space-ability.type';
 import {
-  WorkspaceCaslAction,
-  WorkspaceCaslSubject,
-} from '../casl/interfaces/workspace-ability.type';
-import {
+  ApplyTemplateDto,
   CreateTemplateDto,
   ListTemplatesDto,
   TemplateIdDto,
@@ -39,9 +39,12 @@ export class TemplateController {
     private readonly templateService: TemplateService,
     private readonly templateRepo: TemplateRepo,
     private readonly spaceAbility: SpaceAbilityFactory,
-    private readonly workspaceAbility: WorkspaceAbilityFactory,
+    private readonly templateAccess: TemplateAccessService,
+    private readonly pageRepo: PageRepo,
+    private readonly pageAccessService: PageAccessService,
   ) {}
 
+  @ApiKeyScope('read')
   @HttpCode(HttpStatus.OK)
   @Post('/')
   async list(
@@ -49,9 +52,18 @@ export class TemplateController {
     @AuthUser() user: User,
     @AuthWorkspace() workspace: Workspace,
   ) {
-    return this.templateService.list(user.id, workspace.id, dto);
+    const result = await this.templateService.list(user.id, workspace.id, dto);
+    return {
+      ...result,
+      items: await this.templateAccess.withPermissions(
+        result.items,
+        user,
+        workspace,
+      ),
+    };
   }
 
+  @ApiKeyScope('read')
   @HttpCode(HttpStatus.OK)
   @Post('info')
   async info(
@@ -62,8 +74,8 @@ export class TemplateController {
     const template = await this.getTemplateOrThrow(dto.templateId, workspace.id, {
       includeContent: true,
     });
-    await this.authorizeRead(template, user);
-    return template;
+    await this.templateAccess.authorizeRead(template, user);
+    return this.withPermissions(template, user, workspace);
   }
 
   @HttpCode(HttpStatus.OK)
@@ -73,8 +85,13 @@ export class TemplateController {
     @AuthUser() user: User,
     @AuthWorkspace() workspace: Workspace,
   ) {
-    await this.authorizeWrite(dto.spaceId ?? null, user, workspace);
-    return this.templateService.create(user.id, workspace.id, dto);
+    await this.templateAccess.authorizeWrite(dto.spaceId ?? null, user, workspace);
+    const template = await this.templateService.create(
+      user.id,
+      workspace.id,
+      dto,
+    );
+    return this.withPermissions(template, user, workspace);
   }
 
   @HttpCode(HttpStatus.OK)
@@ -87,17 +104,22 @@ export class TemplateController {
     const template = await this.getTemplateOrThrow(dto.templateId, workspace.id);
 
     // Must be allowed to write the template in its current scope.
-    await this.authorizeWrite(template.spaceId, user, workspace);
+    await this.templateAccess.authorizeWrite(template.spaceId, user, workspace);
 
     // Re-scoping (e.g. space -> global) also requires write on the target scope.
     if (dto.spaceId !== undefined) {
       const targetSpaceId = dto.spaceId ?? null;
       if (targetSpaceId !== template.spaceId) {
-        await this.authorizeWrite(targetSpaceId, user, workspace);
+        await this.templateAccess.authorizeWrite(targetSpaceId, user, workspace);
       }
     }
 
-    return this.templateService.update(user.id, workspace.id, dto);
+    const updated = await this.templateService.update(
+      user.id,
+      workspace.id,
+      dto,
+    );
+    return this.withPermissions(updated, user, workspace);
   }
 
   @HttpCode(HttpStatus.OK)
@@ -108,7 +130,7 @@ export class TemplateController {
     @AuthWorkspace() workspace: Workspace,
   ) {
     const template = await this.getTemplateOrThrow(dto.templateId, workspace.id);
-    await this.authorizeWrite(template.spaceId, user, workspace);
+    await this.templateAccess.authorizeWrite(template.spaceId, user, workspace);
     await this.templateService.delete(workspace.id, dto.templateId);
   }
 
@@ -123,16 +145,46 @@ export class TemplateController {
       includeContent: true,
     });
 
-    // Reading the source template + creating a page in the destination space.
-    await this.authorizeRead(template, user);
-    await this.authorizeCreatePage(dto.spaceId, user);
+    await this.templateAccess.authorizeRead(template, user);
+    await this.authorizeCreatePage(dto, user);
 
     return this.templateService.use(user.id, workspace.id, template, dto);
   }
 
-  // ---------------------------------------------------------------------------
-  // Authorization helpers
-  // ---------------------------------------------------------------------------
+  @HttpCode(HttpStatus.OK)
+  @Post('apply')
+  async apply(
+    @Body() dto: ApplyTemplateDto,
+    @AuthUser() user: User,
+    @AuthWorkspace() workspace: Workspace,
+  ) {
+    const template = await this.getTemplateOrThrow(dto.templateId, workspace.id, {
+      includeContent: true,
+    });
+    await this.templateAccess.authorizeRead(template, user);
+
+    const page = await this.pageRepo.findById(dto.pageId);
+    if (!page || page.workspaceId !== workspace.id || page.deletedAt) {
+      throw new NotFoundException('Page not found');
+    }
+    // Includes page-level restrictions and the page lock.
+    await this.pageAccessService.validateCanEdit(page, user);
+
+    return this.templateService.apply(user.id, template, page, dto);
+  }
+
+  private async withPermissions(
+    template: Template,
+    user: User,
+    workspace: Workspace,
+  ) {
+    const [withPermissions] = await this.templateAccess.withPermissions(
+      [template],
+      user,
+      workspace,
+    );
+    return withPermissions;
+  }
 
   private async getTemplateOrThrow(
     templateId: string,
@@ -150,86 +202,31 @@ export class TemplateController {
     return template;
   }
 
-  private isWorkspaceAdmin(user: User, workspace: Workspace): boolean {
-    const ability = this.workspaceAbility.createForUser(user, workspace);
-    return ability.can(
-      WorkspaceCaslAction.Manage,
-      WorkspaceCaslSubject.Settings,
-    );
-  }
-
-  private allowsMemberTemplates(workspace: Workspace): boolean {
-    return (
-      (workspace.settings as any)?.templates?.allowMemberTemplates === true
-    );
-  }
-
-  /**
-   * Read/list/use access:
-   *  - space-scoped template -> requires `Read` on that space (membership).
-   *  - global template -> any workspace member (JwtAuthGuard already asserts
-   *    workspace membership).
-   */
-  private async authorizeRead(template: Template, user: User): Promise<void> {
-    if (!template.spaceId) {
-      return;
-    }
-    await this.authorizeSpace(template.spaceId, user, SpaceCaslAction.Read);
-  }
-
-  /**
-   * Create/update/delete access:
-   *  - space-scoped template -> requires `Edit` on that space, and non-admins
-   *    are additionally gated by the `allowMemberTemplates` workspace setting.
-   *  - global template (spaceId null) -> workspace admin/owner only.
-   */
-  private async authorizeWrite(
-    spaceId: string | null,
-    user: User,
-    workspace: Workspace,
-  ): Promise<void> {
-    if (!spaceId) {
-      if (!this.isWorkspaceAdmin(user, workspace)) {
-        throw new ForbiddenException(
-          'Only workspace admins can manage global templates',
-        );
-      }
-      return;
-    }
-
-    await this.authorizeSpace(spaceId, user, SpaceCaslAction.Edit);
-
-    if (!this.isWorkspaceAdmin(user, workspace) && !this.allowsMemberTemplates(workspace)) {
-      throw new ForbiddenException(
-        'Template management is restricted to admins by your workspace administrator.',
-      );
-    }
-  }
-
+  // Same gate as pages/create: edit on the parent page, else space-level Create.
   private async authorizeCreatePage(
-    spaceId: string,
+    dto: UseTemplateDto,
     user: User,
   ): Promise<void> {
-    await this.authorizeSpace(spaceId, user, SpaceCaslAction.Create);
-  }
+    if (dto.parentPageId) {
+      const parentPage = await this.pageRepo.findById(dto.parentPageId);
+      if (
+        !parentPage ||
+        parentPage.deletedAt ||
+        parentPage.spaceId !== dto.spaceId
+      ) {
+        throw new NotFoundException('Parent page not found');
+      }
+      await this.pageAccessService.validateCanEdit(parentPage, user);
+      return;
+    }
 
-  /**
-   * Runs a space CASL check, mapping "no role in this space" (which the ability
-   * factory raises as NotFound) to a 403 so template access never leaks a
-   * space's existence.
-   */
-  private async authorizeSpace(
-    spaceId: string,
-    user: User,
-    action: SpaceCaslAction,
-  ): Promise<void> {
     let ability;
     try {
-      ability = await this.spaceAbility.createForUser(user, spaceId);
+      ability = await this.spaceAbility.createForUser(user, dto.spaceId);
     } catch {
       throw new ForbiddenException();
     }
-    if (ability.cannot(action, SpaceCaslSubject.Page)) {
+    if (ability.cannot(SpaceCaslAction.Create, SpaceCaslSubject.Page)) {
       throw new ForbiddenException();
     }
   }

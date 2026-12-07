@@ -2,10 +2,14 @@ import { listApiKeyReadRoutes } from '../../../test/api-key-read-routes.helper';
 
 // Read-only API keys reach these. Add a route only if it changes nothing and returns no credentials.
 const READ_ROUTES = [
+  // McpService withholds the write tools from keys without the write scope.
+  'DELETE /mcp',
   'GET /files/:fileId/:fileName',
+  'GET /mcp',
   'POST /attachments/diagram-history',
   'POST /comments',
   'POST /comments/info',
+  'POST /docx-export',
   'POST /favorites',
   'POST /favorites/ids',
   'POST /file-tasks',
@@ -17,6 +21,7 @@ const READ_ROUTES = [
   'POST /labels',
   'POST /labels/pages',
   'POST /labels/query-pages',
+  'POST /mcp',
   'POST /notifications',
   'POST /notifications/unread-count',
   'POST /pages/attachments',
@@ -36,6 +41,7 @@ const READ_ROUTES = [
   'POST /pages/transclusion/references',
   'POST /pages/trash',
   'POST /pages/watch-status',
+  'POST /personal-space/info',
   'POST /public-spaces',
   'POST /public-spaces/for-space',
   'POST /search',
@@ -49,6 +55,8 @@ const READ_ROUTES = [
   'POST /spaces/trash',
   'POST /spaces/watch-status',
   'POST /spaces/watched-ids',
+  'POST /templates',
+  'POST /templates/info',
   'POST /users/info',
   'POST /users/me',
   'POST /users/recent-pages',
