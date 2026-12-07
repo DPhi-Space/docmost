@@ -15,6 +15,7 @@ import {
   readDiagramDraft,
   type DiagramDraft,
 } from "@/features/attachments/services/diagram-service";
+import { diagramDraftsUnreachable } from "@/features/offline/offline-uploads";
 import { diagramAttachmentName } from "./diagram-name";
 import { diagramZoom, drawingSize } from "./diagram-size";
 import { notifyDiagramSaveError } from "./diagram-save-error";
@@ -248,7 +249,9 @@ export function useDiagramEditor(editor: Editor, type: DiagramType) {
           diagramFileUrl({ id: previousAttachmentId, fileName }));
       const [response, checkpoint] = await Promise.all([
         src ? requestDiagram(src) : null,
-        savedDraftId ? readDiagramDraft(draft) : null,
+        savedDraftId && !diagramDraftsUnreachable(type)
+          ? readDiagramDraft(draft)
+          : null,
       ]);
       let published: Blob | null = null;
       let recovered = checkpoint;

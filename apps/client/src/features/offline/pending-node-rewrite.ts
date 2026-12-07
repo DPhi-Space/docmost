@@ -25,21 +25,30 @@
  * ## When "the node is gone" may be believed
  *
  * Declaring the node deleted deletes the record, and with it the only renderer
- * of the placeholder URL — so a false "gone" bricks the node forever. Three
- * guards make the verdict trustworthy: the open-page claim must name the
- * record's page, the editor instance must agree it is showing that page
- * (`editor.storage.pageId`), and the document must not be in its initial-empty
- * state — a freshly mounted editor holds one empty paragraph until y-indexeddb
- * replays, and "empty" must read as *not loaded yet*, never as *deleted*.
+ * of the placeholder URL — so a false "gone" bricks the node forever. The
+ * guards: the open-page claim must name the record's page, the editor
+ * instance must agree it is showing that page (`editor.storage.pageId`), the
+ * document must not be in its initial-empty state (a freshly mounted editor
+ * holds one empty paragraph until its content arrives), the editor must be
+ * editable (a Read-mode editor's change would not persist), and — for the
+ * verdict — neither the user's draft journal for the page nor the v0.97 dirty
+ * registry may hold unconfirmed edits. An editor whose drafts another tab
+ * owns shows server state without this user's local edits, and the node may
+ * be in those. The journal is read before the document is inspected, so a
+ * draft confirmed mid-check cannot pass as absent.
  */
 
 import { getDefaultStore } from "jotai";
 import type { Editor } from "@tiptap/core";
 import { pageEditorAtom } from "@/features/editor/atoms/editor-atoms";
+import { getSettledUserId, offlineDataIsOurs } from "./data-ownership";
+import { readDirtyPages } from "./dirty-pages";
+import { draftJournalName, journalHasDrafts } from "./draft-journals";
+import { isOfflineEditingEnabled } from "./offline-editing-settings";
 import { uploadedNodeAttrs } from "./pending-media";
 import { getOpenPage, subscribeOpenPage } from "./open-page-registry";
 import {
-  deleteUploadRecord,
+  deleteSettledUpload,
   listUploadRecords,
   uploadsAwaitingRewrite,
   type UploadOutboxRecord,
@@ -78,6 +87,7 @@ export function isInitialEmptyDoc(doc: DocLike): boolean {
 /** The editor surface the rewrite uses; structural so tests need no tiptap. */
 export interface RewriteEditor {
   isDestroyed: boolean;
+  isEditable: boolean;
   storage: { pageId?: string };
   state: { doc: DocLike };
   commands: {
@@ -134,14 +144,9 @@ export function rewritePendingNode(
           ...uploadedNodeAttrs(record.nodeType, uploaded),
         };
         /**
-         * An Excalidraw node with no `src` is one the user has created but
-         * never explicitly saved — the modal's 30 s autosave uploads content
-         * and records only the attachment id, and the node keeps rendering as
-         * the "double-click to edit" card until Save & Exit sets `src`
-         * (upstream's `updateSrc=false` path). Introducing `src` here would
-         * flip the node into its image view, which recreates the node view —
-         * and if the modal is open mid-draw, tears it down. Rewrite the id
-         * and leave `src` in whatever state the user's actions put it.
+         * An Excalidraw node with no `src` renders as the "double-click to
+         * edit" card; introducing one here would swap its node view. Rewrite
+         * the id and leave `src` as the user's actions left it.
          */
         if (record.nodeType === "excalidraw" && !target.attrs.src) {
           delete next.src;
@@ -173,17 +178,90 @@ function liveEditorForPage(pageId: string): RewriteEditor | null {
   return candidate;
 }
 
+/** Attachment ids whose diagram modal is open in this tab, with a count. */
+const openDiagramSessions = new Map<string, number>();
+
+/**
+ * Hold off rewrites of a diagram while its modal is open: upstream's Save &
+ * Exit refuses ("diagram changed") once the node's id moved under it. Returns
+ * the release.
+ */
+export function holdDiagramSession(attachmentId: string): () => void {
+  openDiagramSessions.set(
+    attachmentId,
+    (openDiagramSessions.get(attachmentId) ?? 0) + 1,
+  );
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const count = (openDiagramSessions.get(attachmentId) ?? 1) - 1;
+    if (count > 0) openDiagramSessions.set(attachmentId, count);
+    else openDiagramSessions.delete(attachmentId);
+    if (isOfflineEditingEnabled()) void settleDeferredRewrites();
+  };
+}
+
+async function pageHasUnconfirmedDrafts(pageId: string): Promise<boolean> {
+  const userId = getSettledUserId();
+  if (!userId) return true;
+  // A v0.97 edit not yet migrated lives only in the legacy document, which
+  // the editor does not show.
+  const legacy = await readDirtyPages();
+  if (!legacy.readable || legacy.records.some((r) => r.pageId === pageId)) {
+    return true;
+  }
+  return journalHasDrafts(draftJournalName(pageId, userId));
+}
+
+/**
+ * How many nodes of this type on the page's live editor point at the id;
+ * `null` when no editor for that page can be trusted right now.
+ */
+export function countNodesOnOpenPage(
+  pageId: string,
+  nodeType: string,
+  attachmentId: string,
+): number | null {
+  const editor = liveEditorForPage(pageId) as unknown as Editor | null;
+  if (!editor) return null;
+  let count = 0;
+  editor.state.doc.descendants((node) => {
+    if (
+      node.type.name === nodeType &&
+      node.attrs.attachmentId === attachmentId
+    ) {
+      count += 1;
+    }
+  });
+  return count;
+}
+
 /**
  * Try the rewrite against the page's live editor, if there is one worth
- * trusting. Pure lookup + `rewritePendingNode`; deciding what to do with the
- * outcome is the caller's job.
+ * trusting. Deciding what to do with the outcome is the caller's job; a
+ * `node-gone` answer means the caller deletes the record, so it is logged.
  */
-export function attemptPendingRewrite(
+export async function attemptPendingRewrite(
   record: UploadOutboxRecord,
-): RewriteOutcome {
-  const editor = liveEditorForPage(record.pageId);
+  hasUnconfirmedDrafts: (pageId: string) => Promise<boolean> = pageHasUnconfirmedDrafts,
+): Promise<RewriteOutcome> {
+  const trusted = () => {
+    if (openDiagramSessions.has(record.attachmentId)) return null;
+    const editor = liveEditorForPage(record.pageId);
+    return editor?.isEditable ? editor : null;
+  };
+  if (!trusted()) return "unavailable";
+  const drafts = await hasUnconfirmedDrafts(record.pageId);
+  const editor = trusted();
   if (!editor) return "unavailable";
-  return rewritePendingNode(editor, record);
+  const outcome = rewritePendingNode(editor, record);
+  if (outcome !== "node-gone") return outcome;
+  if (drafts) return "unavailable";
+  console.info(
+    `[docmost] offline uploads: no node references ${record.attachmentId} on page ${record.pageId}; dropping it`,
+  );
+  return "node-gone";
 }
 
 /**
@@ -192,25 +270,32 @@ export function attemptPendingRewrite(
  * longer references the placeholder; in the second the user deleted the node,
  * and the uploaded attachment simply goes unreferenced, exactly as if they had
  * deleted an image moments after inserting it online.
+ *
+ * Does nothing until the offline data on this disk is known to be the
+ * signed-in user's: records are keyed by real ids too, so a previous user's
+ * record could otherwise re-point this user's node.
  */
 export async function settleDeferredRewrites(
   deps: {
     listUploadRecords?: typeof listUploadRecords;
-    deleteUploadRecord?: typeof deleteUploadRecord;
+    deleteSettledUpload?: typeof deleteSettledUpload;
     attempt?: typeof attemptPendingRewrite;
+    isOurs?: () => boolean;
   } = {},
 ): Promise<number> {
   const {
     listUploadRecords: list = listUploadRecords,
-    deleteUploadRecord: remove = deleteUploadRecord,
+    deleteSettledUpload: remove = deleteSettledUpload,
     attempt = attemptPendingRewrite,
+    isOurs = offlineDataIsOurs,
   } = deps;
+  if (!isOurs()) return 0;
 
   let settled = 0;
   for (const record of uploadsAwaitingRewrite(await list())) {
-    const outcome = attempt(record);
+    const outcome = await attempt(record);
     if (outcome === "rewritten" || outcome === "node-gone") {
-      await remove(record.attachmentId);
+      await remove(record);
       settled += 1;
     }
   }

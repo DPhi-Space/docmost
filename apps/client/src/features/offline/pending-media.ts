@@ -7,8 +7,8 @@
  * the knowledge cannot drift between the enqueue path and the rewrite path.
  * The shapes are transcriptions of the upstream upload pipeline — the final
  * `tr.setNodeMarkup` calls in `packages/editor-ext/src/lib/{image,video,pdf,
- * attachment}-upload.ts` and the `updateAttributes` call in
- * `excalidraw-menu.tsx` — not designs of our own.
+ * attachment}-upload.ts` and the publish in `use-diagram-draft.tsx` — not
+ * designs of our own.
  *
  * ## Why a pending node carries a REAL-shaped attachment URL
  *
@@ -167,15 +167,14 @@ export function uploadedNodeAttrs(
         size: uploaded.fileSize,
         attachmentId: uploaded.id,
       };
-    case "excalidraw": {
-      const t = uploaded.updatedAt ? new Date(uploaded.updatedAt).getTime() : 0;
+    case "excalidraw":
       return {
-        src: `${src}?t=${t}`,
+        // Upstream's diagram URL shape (`diagramFileUrl`).
+        src: pendingFileSrc(uploaded.id, uploaded.fileName),
         title: uploaded.fileName,
         size: uploaded.fileSize,
         attachmentId: uploaded.id,
       };
-    }
   }
 }
 

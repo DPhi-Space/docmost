@@ -13,13 +13,14 @@
  *
  * Every queued upload has exactly one attachment id the document points at:
  *
- * - `mode: "create"` — a **client-generated placeholder id**. The node is
- *   inserted with `src = /api/files/<placeholder>/<fileName>` so the document
- *   is self-consistent, the service worker can serve the blob for that URL
- *   (`sw/outbox-serving.ts`), and the replay can find the node to rewrite once
- *   the server has assigned the real id.
- * - `mode: "overwrite"` — the **real server id** of an existing Excalidraw
- *   attachment, replayed as the same overwrite `uploadFile` performs online.
+ * - new media, or a new Excalidraw diagram: a **client-generated placeholder
+ *   id**. The node is inserted with `src = /api/files/<placeholder>/<fileName>`
+ *   so the document is self-consistent, the service worker can serve the blob
+ *   for that URL (`sw/outbox-serving.ts`), and the replay can find the node to
+ *   rewrite once the server has assigned the real id.
+ * - an existing Excalidraw diagram: the **real id of the version the node
+ *   shows**. The node keeps it while offline (collaborators keep seeing that
+ *   version); this device's service worker serves the queued blob for it.
  *
  * Keying the store by that id gives three properties for free: a re-save of
  * the same diagram *replaces* its queued blob instead of queueing a duplicate
@@ -50,7 +51,16 @@
  * `session-expiry.ts`.
  */
 
-import { clear, createStore, del, entries, get, set, type UseStore } from "idb-keyval";
+import {
+  clear,
+  createStore,
+  del,
+  entries,
+  get,
+  promisifyRequest,
+  set,
+  type UseStore,
+} from "idb-keyval";
 import type { DirtyPageLink } from "./dirty-pages";
 
 export const UPLOAD_OUTBOX_DB_NAME = "docmost-offline-outbox";
@@ -68,10 +78,10 @@ export type PendingNodeType =
   | "attachment";
 
 /**
- * `create`: replayed as a plain upload; the server assigns a fresh id and the
- * node attrs must be rewritten from the placeholder to it.
- * `overwrite`: replayed with the `attachmentId` form of `uploadFile`, which the
- * server treats as "replace the file body of this existing attachment".
+ * `create`: the server assigns a fresh id and the node attrs are rewritten
+ * from the record's id to it.
+ * `overwrite`: written only before diagrams were versioned; replayed and
+ * rewritten like `create`, see {@link publishedPredecessor}.
  */
 export type UploadMode = "create" | "overwrite";
 
@@ -121,6 +131,18 @@ export interface UploadOutboxRecord {
   uploaded?: UploadedAttachmentInfo;
   /** Same metadata the dirty registry keeps: enough to link to the page. */
   link?: DirtyPageLink;
+  /**
+   * Excalidraw only: the published version this save continues from; never a
+   * placeholder.
+   */
+  previousAttachmentId?: string;
+  /** Excalidraw only: makes a retried replay return the same version. */
+  publishId?: string;
+  /**
+   * No node points at this key: an earlier offline save of a diagram, kept so
+   * it still becomes a version. Deleted as soon as its upload lands.
+   */
+  replayOnly?: boolean;
 }
 
 /**
@@ -131,6 +153,11 @@ export interface UploadOutboxBackend {
   get(key: string): Promise<UploadOutboxRecord | undefined>;
   set(key: string, value: UploadOutboxRecord): Promise<void>;
   del(key: string): Promise<void>;
+  /** Deletes only if `matches` accepts the record read in the same transaction. */
+  deleteIf(
+    key: string,
+    matches: (current: UploadOutboxRecord | undefined) => boolean,
+  ): Promise<void>;
   entries(): Promise<[string, UploadOutboxRecord][]>;
   clear(): Promise<void>;
 }
@@ -149,6 +176,14 @@ function defaultBackend(): UploadOutboxBackend {
     get: (key) => get<UploadOutboxRecord>(key, s),
     set: (key, value) => set(key, value, s),
     del: (key) => del(key, s),
+    deleteIf: (key, matches) =>
+      s("readwrite", (os) => {
+        const request = os.get(key);
+        request.onsuccess = () => {
+          if (matches(request.result)) os.delete(key);
+        };
+        return promisifyRequest(os.transaction);
+      }),
     entries: () => entries<string, UploadOutboxRecord>(s),
     clear: () => clear(s),
   };
@@ -178,17 +213,22 @@ export interface EnqueueUploadInput {
   fileName: string;
   mimeType: string;
   link?: DirtyPageLink;
+  previousAttachmentId?: string;
+  publishId?: string;
 }
 
 /**
  * Queue (or re-queue) an upload.
  *
  * A record that already exists for the same attachment id is **replaced in
- * content but not in identity**: `createdAt`, `kind`, `nodeType` and `mode`
- * survive, so a diagram saved three times offline is still one `create` replay
- * in its original queue position. A `blocked` mark is *cleared* — unlike a
- * dirty page, a re-save is a new file, and the server's last answer was about
- * the previous body (a diagram blocked for "too large" can be saved smaller).
+ * content but not in identity**: `kind`, `nodeType` and `mode` survive. It
+ * moves to the back of the queue (`createdAt` is now), behind any
+ * replay-only copy of its previous blob (see {@link preserveAsReplayOnly}). A
+ * `blocked` mark is *cleared* — a re-save is a new file, and the server's last
+ * answer was about the previous body (a diagram blocked for "too large" can be
+ * saved smaller). An `uploaded` record goes back to `pending`; the caller
+ * passes the predecessor (`publishedPredecessor` of the record it replaces).
+ * A caller must never replace a `pending` blob without preserving it first.
  *
  * Returns false when the write failed (quota, private mode) so the caller can
  * say so instead of letting the user believe the save landed.
@@ -210,10 +250,12 @@ export async function enqueueUpload(
       blob: input.blob,
       fileName: input.fileName,
       mimeType: input.mimeType,
-      createdAt: existing?.createdAt ?? now,
+      createdAt: now,
       updatedAt: now,
       status: "pending",
       link: input.link ?? existing?.link,
+      previousAttachmentId: input.previousAttachmentId,
+      publishId: input.publishId,
     });
     return true;
   } catch {
@@ -277,7 +319,17 @@ export async function markUploadUploaded(
     const store = backend ?? defaultBackend();
     const existing = await store.get(attachmentId);
     if (!existing) return;
-    if (existing.updatedAt > asOf) return;
+    if (existing.updatedAt > asOf) {
+      // A newer save arrived mid-upload: it stays pending, and continues from
+      // the version that just landed rather than branching beside it.
+      if (existing.kind === "excalidraw") {
+        await store.set(attachmentId, {
+          ...existing,
+          previousAttachmentId: uploaded.id,
+        });
+      }
+      return;
+    }
     await store.set(attachmentId, {
       ...existing,
       status: "uploaded",
@@ -300,6 +352,25 @@ export async function deleteUploadRecord(
     await (backend ?? defaultBackend()).del(attachmentId);
   } catch {
     // A stale entry costs one redundant replay attempt, nothing more.
+  }
+}
+
+/**
+ * Forget an upload whose rewrite settled, unless a newer save (from another
+ * tab, say) replaced the record after `seen` was read.
+ */
+export async function deleteSettledUpload(
+  seen: UploadOutboxRecord,
+  backend?: UploadOutboxBackend,
+): Promise<void> {
+  try {
+    await (backend ?? defaultBackend()).deleteIf(
+      seen.attachmentId,
+      (current) =>
+        current?.status === "uploaded" && current.updatedAt === seen.updatedAt,
+    );
+  } catch {
+    // Kept: the next settle attempt decides again.
   }
 }
 
@@ -404,6 +475,67 @@ export function uploadsAwaitingRewrite(
 }
 
 /**
+ * The published Excalidraw version a record's next upload continues from:
+ * what was already uploaded for it, else the version it was saved from (none
+ * for a new diagram). A legacy `overwrite` record never stored one; its key is
+ * that version.
+ */
+export function publishedPredecessor(
+  record: UploadOutboxRecord,
+): string | undefined {
+  if (record.uploaded) return record.uploaded.id;
+  if (record.previousAttachmentId) return record.previousAttachmentId;
+  return record.mode === "overwrite" ? record.attachmentId : undefined;
+}
+
+/**
+ * Keep a pending record's blob — which no server has seen — under a fresh key
+ * as a replay-only record, so a newer save can take over the record's key.
+ * The copy keeps its own predecessor and publish id, and sorts before the
+ * newer save.
+ */
+export async function preserveAsReplayOnly(
+  record: UploadOutboxRecord,
+  backend?: UploadOutboxBackend,
+): Promise<boolean> {
+  const key = newPlaceholderAttachmentId();
+  try {
+    await (backend ?? defaultBackend()).set(key, {
+      ...record,
+      attachmentId: key,
+      previousAttachmentId: publishedPredecessor(record),
+      createdAt: record.updatedAt,
+      replayOnly: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Give a record a publish id before its first upload, so a retry after a lost
+ * response returns the same version. Returns the id even if persisting it
+ * failed; a retry then merely risks one duplicate version.
+ */
+export async function ensurePublishId(
+  attachmentId: string,
+  newId: () => string,
+  backend?: UploadOutboxBackend,
+): Promise<string> {
+  const id = newId();
+  try {
+    const store = backend ?? defaultBackend();
+    const existing = await store.get(attachmentId);
+    if (existing?.publishId) return existing.publishId;
+    if (existing) await store.set(attachmentId, { ...existing, publishId: id });
+  } catch {
+    // See above.
+  }
+  return id;
+}
+
+/**
  * The `src`/`url` a queued upload's node carries while the upload is pending.
  *
  * Deliberately shaped exactly like a real attachment URL: the service worker's
@@ -416,13 +548,13 @@ export function pendingFileSrc(attachmentId: string, fileName: string): string {
 }
 
 /**
- * A placeholder attachment id for a `create` record.
+ * A placeholder attachment id for a record.
  *
  * A real UUID on purpose: attachment URLs are pattern-matched in a few places
  * (`editor-paste-handler.tsx`'s `ATTACHMENT_URL_RE` expects `[0-9a-f-]+`), and
  * a shape that matches keeps every such consumer behaving as it would for a
- * real attachment. The id never reaches the server — a `create` replay uploads
- * *without* an attachment id and takes the server's.
+ * real attachment. The id never reaches the server — the replay sends the
+ * record's published predecessor, if any, and takes the server's new id.
  */
 export function newPlaceholderAttachmentId(): string {
   const cryptoApi = globalThis.crypto as Crypto | undefined;
@@ -430,4 +562,13 @@ export function newPlaceholderAttachmentId(): string {
   // Fallback for antique WebViews: random hex in UUID grouping.
   const hex = () => Math.floor(Math.random() * 16).toString(16);
   return "xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx".replace(/x/g, hex);
+}
+
+/**
+ * Placeholders are v4 UUIDs; the server mints every attachment id as uuid7.
+ * Lets a node whose outbox record is gone still be recognised as pointing at
+ * nothing the server knows.
+ */
+export function isPlaceholderAttachmentId(id: string): boolean {
+  return id.charAt(14) === "4";
 }

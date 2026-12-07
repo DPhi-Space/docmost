@@ -1,9 +1,9 @@
 /**
- * The Excalidraw save seam (`saveExcalidrawOrQueue`), pinned where the #42
- * review looked: what a queued overwrite does to the node attrs (gap #3), and
- * what happens to a queued record when the *online* path meets it — a server
- * refusal must rethrow and must NOT delete the queued record, because the
- * queued blob may be the only copy of the drawing.
+ * The diagram publish seam (`publishDiagramOrQueue`): with the switch off it
+ * is upstream's `uploadFile` apart from never sending a placeholder; offline
+ * it queues under the node's own id (a placeholder only for a new diagram);
+ * and no path ever deletes a queued record, which may be the only copy of the
+ * drawing.
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -29,284 +29,391 @@ vi.mock("./upload-replay", () => ({
   publishUploadState: vi.fn(),
 }));
 
+const isOfflineEditingEnabled = vi.fn(() => true);
+vi.mock("./offline-editing-settings", () => ({
+  isOfflineEditingEnabled: () => isOfflineEditingEnabled(),
+}));
+
+const countNodesOnOpenPage = vi.fn(
+  (..._args: unknown[]): number | null => 1,
+);
+vi.mock("./pending-node-rewrite", () => ({
+  holdDiagramSession: () => () => {},
+  countNodesOnOpenPage: (...args: unknown[]) => countNodesOnOpenPage(...args),
+}));
+
 const shouldQueueUploadsOffline = vi.fn(() => false);
 vi.mock("./upload-interception", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./upload-interception")>()),
   shouldQueueUploadsOffline: () => shouldQueueUploadsOffline(),
 }));
 
-const enqueueUpload = vi.fn(async () => true);
-const deleteUploadRecord = vi.fn(async () => {});
-const readUploadRecord = vi.fn(async () => undefined as unknown);
+const enqueueUpload = vi.fn(async (..._args: unknown[]) => true);
+const deleteUploadRecord = vi.fn(async (..._args: unknown[]) => {});
+const readUploadRecord = vi.fn(
+  async (..._args: unknown[]) => undefined as unknown,
+);
+const preserveAsReplayOnly = vi.fn(async (..._args: unknown[]) => true);
 vi.mock("./upload-outbox", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./upload-outbox")>()),
-  enqueueUpload: (...args: unknown[]) => enqueueUpload(...(args as [])),
-  deleteUploadRecord: (...args: unknown[]) =>
-    deleteUploadRecord(...(args as [])),
-  readUploadRecord: (...args: unknown[]) => readUploadRecord(...(args as [])),
+  enqueueUpload: (...args: unknown[]) => enqueueUpload(...args),
+  deleteUploadRecord: (...args: unknown[]) => deleteUploadRecord(...args),
+  readUploadRecord: (...args: unknown[]) => readUploadRecord(...args),
+  preserveAsReplayOnly: (...args: unknown[]) => preserveAsReplayOnly(...args),
   listUploadRecords: async () => [],
 }));
 
-const { saveExcalidrawOrQueue } = await import("./offline-uploads");
+const { publishDiagramOrQueue, publishedDiagramSrc, diagramDraftsUnreachable } =
+  await import("./offline-uploads");
+
+// Shapes matter: placeholders are v4 UUIDs, server ids uuid7.
+const R = "0191aaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa";
+const N = "0191bbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb";
+const P = "11111111-1111-4111-8111-111111111111";
 
 const svgFile = () =>
   new File(["<svg/>"], "diagram.excalidraw.svg", { type: "image/svg+xml" });
 
+const target = { pageId: "page-1" };
+
+const serverAttachment = {
+  id: N,
+  fileName: "diagram.excalidraw.svg",
+  fileSize: 6,
+  mimeType: "image/svg+xml",
+};
+
+function queuedRecord(extra: Record<string, unknown>) {
+  return {
+    pageId: "page-1",
+    kind: "excalidraw",
+    nodeType: "excalidraw",
+    mode: "create",
+    status: "pending",
+    fileName: "diagram.excalidraw.svg",
+    ...extra,
+  };
+}
+
+const excalidraw = (previousAttachmentId?: string, publishId = "publish-2") => ({
+  type: "excalidraw" as const,
+  previousAttachmentId,
+  publishId,
+});
+
 beforeEach(() => {
   vi.clearAllMocks();
+  isOfflineEditingEnabled.mockReturnValue(true);
   shouldQueueUploadsOffline.mockReturnValue(false);
   readUploadRecord.mockResolvedValue(undefined);
+  countNodesOnOpenPage.mockReturnValue(1);
+  preserveAsReplayOnly.mockResolvedValue(true);
   enqueueUpload.mockResolvedValue(true);
+  uploadFile.mockResolvedValue(serverAttachment);
 });
 
-describe("saveExcalidrawOrQueue — queued overwrite (offline)", () => {
-  it("gap #3: returns refreshed attrs (same id and path, new ?t) so the preview re-fetches", async () => {
+describe("publishDiagramOrQueue — switch off", () => {
+  beforeEach(() => {
+    isOfflineEditingEnabled.mockReturnValue(false);
     shouldQueueUploadsOffline.mockReturnValue(true);
+  });
 
-    const result = await saveExcalidrawOrQueue({
-      file: svgFile(),
-      pageId: "page-1",
-      attachmentId: "real-id",
-    });
+  it("a real id: exactly uploadFile, nothing read, written or queued", async () => {
+    const file = svgFile();
+    const options = excalidraw(R);
 
-    expect(result.queued).toBe(true);
-    // Not null (the pre-fix behaviour): the node view re-assigns `el.src`
-    // when it changes, and the SW serves the queued blob for this id, so a
-    // fresh cache-buster is what makes the new drawing appear immediately.
-    expect(result.attrs).not.toBeNull();
-    expect(result.attrs?.attachmentId).toBe("real-id");
-    expect(result.attrs?.src).toMatch(
-      /^\/api\/files\/real-id\/diagram\.excalidraw\.svg\?t=\d+$/,
-    );
-    expect(enqueueUpload).toHaveBeenCalledWith(
-      expect.objectContaining({ attachmentId: "real-id", mode: "overwrite" }),
+    const result = await publishDiagramOrQueue(file, target, options);
+
+    expect(result).toBe(serverAttachment);
+    expect(uploadFile).toHaveBeenCalledWith(file, target, options);
+    expect(readUploadRecord).not.toHaveBeenCalled();
+    expect(enqueueUpload).not.toHaveBeenCalled();
+    expect(publishedDiagramSrc(result)).toBe(
+      `/api/files/${N}/diagram.excalidraw.svg`,
     );
   });
 
-  it("a new diagram still gets pending attrs under its placeholder id", async () => {
-    shouldQueueUploadsOffline.mockReturnValue(true);
+  it("a placeholder with a record: read only, and the placeholder is not sent", async () => {
+    readUploadRecord.mockResolvedValue(
+      queuedRecord({ attachmentId: P, previousAttachmentId: R }),
+    );
 
-    const result = await saveExcalidrawOrQueue({
-      file: svgFile(),
-      pageId: "page-1",
-      attachmentId: null,
-    });
+    await publishDiagramOrQueue(svgFile(), target, excalidraw(P));
 
-    expect(result.queued).toBe(true);
-    expect(result.attrs?.attachmentId).toBeTruthy();
-    expect(result.attrs?.src).toContain(`/api/files/${result.attrs?.attachmentId}/`);
-    expect(enqueueUpload).toHaveBeenCalledWith(
-      expect.objectContaining({ mode: "create" }),
+    expect(uploadFile).toHaveBeenCalledWith(
+      expect.anything(),
+      target,
+      excalidraw(R),
+    );
+    expect(enqueueUpload).not.toHaveBeenCalled();
+    expect(deleteUploadRecord).not.toHaveBeenCalled();
+  });
+
+  it("a placeholder whose record is gone publishes as a new diagram", async () => {
+    await publishDiagramOrQueue(svgFile(), target, excalidraw(P));
+
+    expect(uploadFile).toHaveBeenCalledWith(
+      expect.anything(),
+      target,
+      excalidraw(undefined),
     );
   });
 });
 
-describe("saveExcalidrawOrQueue — online path against a queued record", () => {
-  it("BUG 1 family: a server refusal rethrows and KEEPS the queued record", async () => {
-    // The modal-open-across-reconnect case: a queued overwrite exists, the
-    // session is back online, and the direct save is refused (locked page,
-    // access revoked). The refusal must surface to the caller — and the
-    // queued blob, the only copy of the drawing, must stay in the outbox for
-    // the replay to surface as blocked.
-    readUploadRecord.mockResolvedValue({
-      attachmentId: "real-id",
-      mode: "overwrite",
-      status: "pending",
-    });
+describe("publishDiagramOrQueue — never queued", () => {
+  beforeEach(() => shouldQueueUploadsOffline.mockReturnValue(true));
+
+  it("draw.io", async () => {
+    const drawio = { ...excalidraw(R), type: "drawio" as const };
+    await publishDiagramOrQueue(svgFile(), target, drawio);
+    expect(uploadFile).toHaveBeenCalledWith(expect.anything(), target, drawio);
+    expect(enqueueUpload).not.toHaveBeenCalled();
+  });
+
+  it("template diagrams", async () => {
+    const template = { templateId: "template-1" };
+    await publishDiagramOrQueue(svgFile(), template, excalidraw(R));
+    expect(uploadFile).toHaveBeenCalledWith(
+      expect.anything(),
+      template,
+      excalidraw(R),
+    );
+    expect(enqueueUpload).not.toHaveBeenCalled();
+  });
+});
+
+describe("publishDiagramOrQueue — offline", () => {
+  beforeEach(() => shouldQueueUploadsOffline.mockReturnValue(true));
+
+  it("a new diagram gets a placeholder once, and a cache-busted src", async () => {
+    const result = await publishDiagramOrQueue(
+      svgFile(),
+      target,
+      excalidraw(undefined, "publish-1"),
+    );
+
+    expect(uploadFile).not.toHaveBeenCalled();
+    expect(result.id.charAt(14)).toBe("4");
+    expect(enqueueUpload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachmentId: result.id,
+        pageId: "page-1",
+        kind: "excalidraw",
+        nodeType: "excalidraw",
+        previousAttachmentId: undefined,
+        publishId: "publish-1",
+      }),
+    );
+    expect(publishedDiagramSrc(result)).toMatch(
+      new RegExp(`^/api/files/${result.id}/diagram\\.excalidraw\\.svg\\?t=\\d+$`),
+    );
+  });
+
+  it("an existing diagram keeps its id: the record is keyed by it", async () => {
+    const result = await publishDiagramOrQueue(svgFile(), target, excalidraw(R));
+
+    expect(result.id).toBe(R);
+    expect(enqueueUpload).toHaveBeenCalledWith(
+      expect.objectContaining({ attachmentId: R, previousAttachmentId: R }),
+    );
+    expect(publishedDiagramSrc(result)).toMatch(/\?t=\d+$/);
+  });
+
+  it("re-saving a pending diagram keeps its id and keeps the unsent blob as a replay-only copy", async () => {
+    const pending = queuedRecord({ attachmentId: P, previousAttachmentId: R });
+    readUploadRecord.mockResolvedValue(pending);
+
+    const result = await publishDiagramOrQueue(svgFile(), target, excalidraw(P));
+
+    expect(result.id).toBe(P);
+    expect(preserveAsReplayOnly).toHaveBeenCalledWith(pending);
+    expect(preserveAsReplayOnly.mock.invocationCallOrder[0]).toBeLessThan(
+      enqueueUpload.mock.invocationCallOrder[0],
+    );
+    expect(enqueueUpload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachmentId: P,
+        previousAttachmentId: R,
+        publishId: "publish-2",
+      }),
+    );
+    expect(deleteUploadRecord).not.toHaveBeenCalled();
+  });
+
+  it("a record uploaded but not yet rewritten continues from the uploaded version", async () => {
+    readUploadRecord.mockResolvedValue(
+      queuedRecord({
+        attachmentId: R,
+        previousAttachmentId: R,
+        status: "uploaded",
+        uploaded: { id: N, fileName: "d.svg", fileSize: 1, mimeType: "x" },
+      }),
+    );
+
+    await publishDiagramOrQueue(svgFile(), target, excalidraw(R));
+
+    expect(enqueueUpload).toHaveBeenCalledWith(
+      expect.objectContaining({ attachmentId: R, previousAttachmentId: N }),
+    );
+    // Its bytes are already on the server: updated in place.
+    expect(preserveAsReplayOnly).not.toHaveBeenCalled();
+  });
+
+  it("a legacy overwrite record continues from the id it is keyed by", async () => {
+    readUploadRecord.mockResolvedValue(
+      queuedRecord({ attachmentId: R, mode: "overwrite" }),
+    );
+
+    await publishDiagramOrQueue(svgFile(), target, excalidraw(R));
+
+    expect(enqueueUpload).toHaveBeenCalledWith(
+      expect.objectContaining({ attachmentId: R, previousAttachmentId: R }),
+    );
+    // Its blob was never uploaded: kept, not overwritten.
+    expect(preserveAsReplayOnly).toHaveBeenCalledOnce();
+  });
+
+  it("a record of another page is left alone: fresh placeholder, no predecessor", async () => {
+    readUploadRecord.mockResolvedValue(
+      queuedRecord({
+        attachmentId: P,
+        pageId: "page-2",
+        previousAttachmentId: R,
+      }),
+    );
+
+    const result = await publishDiagramOrQueue(svgFile(), target, excalidraw(P));
+
+    expect(result.id).not.toBe(P);
+    expect(enqueueUpload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachmentId: result.id,
+        previousAttachmentId: undefined,
+      }),
+    );
+  });
+
+  it("a copy of R elsewhere on the page: fresh placeholder, the copy's record untouched", async () => {
+    countNodesOnOpenPage.mockReturnValue(2);
+    readUploadRecord.mockResolvedValue(
+      queuedRecord({ attachmentId: R, previousAttachmentId: R }),
+    );
+
+    const result = await publishDiagramOrQueue(svgFile(), target, excalidraw(R));
+
+    expect(countNodesOnOpenPage).toHaveBeenCalledWith("page-1", "excalidraw", R);
+    expect(result.id).not.toBe(R);
+    expect(enqueueUpload).toHaveBeenCalledTimes(1);
+    expect(enqueueUpload).toHaveBeenCalledWith(
+      expect.objectContaining({ attachmentId: result.id, previousAttachmentId: R }),
+    );
+    expect(preserveAsReplayOnly).not.toHaveBeenCalled();
+    expect(deleteUploadRecord).not.toHaveBeenCalled();
+  });
+
+  it("no trustworthy editor to count with: fresh placeholder", async () => {
+    countNodesOnOpenPage.mockReturnValue(null);
+
+    const result = await publishDiagramOrQueue(svgFile(), target, excalidraw(R));
+
+    expect(result.id).not.toBe(R);
+    expect(enqueueUpload).toHaveBeenCalledWith(
+      expect.objectContaining({ attachmentId: result.id, previousAttachmentId: R }),
+    );
+  });
+
+  it("if the unsent blob cannot be preserved, nothing is overwritten and the save throws", async () => {
+    preserveAsReplayOnly.mockResolvedValue(false);
+    readUploadRecord.mockResolvedValue(
+      queuedRecord({ attachmentId: P, previousAttachmentId: R }),
+    );
+
+    await expect(
+      publishDiagramOrQueue(svgFile(), target, excalidraw(P)),
+    ).rejects.toThrow();
+    expect(enqueueUpload).not.toHaveBeenCalled();
+  });
+
+  it("an outbox write failure throws so the modal stays open", async () => {
+    enqueueUpload.mockResolvedValue(false);
+
+    await expect(
+      publishDiagramOrQueue(svgFile(), target, excalidraw(R)),
+    ).rejects.toThrow();
+  });
+});
+
+describe("publishDiagramOrQueue — online", () => {
+  it("never sends a placeholder: uploads from its record's predecessor, deletes nothing", async () => {
+    readUploadRecord.mockResolvedValue(
+      queuedRecord({ attachmentId: P, previousAttachmentId: R }),
+    );
+
+    const result = await publishDiagramOrQueue(svgFile(), target, excalidraw(P));
+
+    expect(result).toBe(serverAttachment);
+    expect(uploadFile).toHaveBeenCalledWith(
+      expect.anything(),
+      target,
+      excalidraw(R),
+    );
+    expect(deleteUploadRecord).not.toHaveBeenCalled();
+    expect(publishedDiagramSrc(result)).toBe(
+      `/api/files/${N}/diagram.excalidraw.svg`,
+    );
+  });
+
+  it("a server refusal rethrows and queues nothing", async () => {
     const refusal = Object.assign(new Error("Forbidden"), {
       response: { status: 403 },
     });
     uploadFile.mockRejectedValue(refusal);
 
     await expect(
-      saveExcalidrawOrQueue({
-        file: svgFile(),
-        pageId: "page-1",
-        attachmentId: "real-id",
-      }),
+      publishDiagramOrQueue(svgFile(), target, excalidraw(R)),
     ).rejects.toBe(refusal);
-
-    expect(deleteUploadRecord).not.toHaveBeenCalled();
+    expect(enqueueUpload).not.toHaveBeenCalled();
   });
 
-  it("a successful direct save supersedes (deletes) the queued record", async () => {
-    readUploadRecord.mockResolvedValue({
-      attachmentId: "real-id",
-      mode: "overwrite",
-      status: "pending",
-    });
-    uploadFile.mockResolvedValue({
-      id: "real-id",
-      fileName: "diagram.excalidraw.svg",
-      fileSize: 6,
-      mimeType: "image/svg+xml",
-      updatedAt: new Date().toISOString(),
-    });
-
-    const result = await saveExcalidrawOrQueue({
-      file: svgFile(),
-      pageId: "page-1",
-      attachmentId: "real-id",
-    });
-
-    expect(result.queued).toBe(false);
-    expect(deleteUploadRecord).toHaveBeenCalledWith("real-id");
-  });
-
-  it("a placeholder id never reaches the server: the save uploads fresh", async () => {
-    readUploadRecord.mockResolvedValue({
-      attachmentId: "placeholder-id",
-      mode: "create",
-      status: "pending",
-    });
-    uploadFile.mockResolvedValue({
-      id: "server-id",
-      fileName: "diagram.excalidraw.svg",
-      fileSize: 6,
-      mimeType: "image/svg+xml",
-      updatedAt: new Date().toISOString(),
-    });
-
-    await saveExcalidrawOrQueue({
-      file: svgFile(),
-      pageId: "page-1",
-      attachmentId: "placeholder-id",
-    });
-
-    // Third argument (attachmentId) must be undefined for a placeholder.
-    expect(uploadFile).toHaveBeenCalledWith(
-      expect.anything(),
-      "page-1",
-      undefined,
+  it("a transport failure reroutes into the queue keeping predecessor and publish id", async () => {
+    readUploadRecord.mockResolvedValue(
+      queuedRecord({ attachmentId: P, previousAttachmentId: R }),
     );
-    expect(deleteUploadRecord).toHaveBeenCalledWith("placeholder-id");
+    uploadFile.mockImplementation(async () => {
+      shouldQueueUploadsOffline.mockReturnValue(true);
+      throw new Error("Network Error");
+    });
+
+    const result = await publishDiagramOrQueue(svgFile(), target, excalidraw(P));
+
+    expect(result.id).toBe(P);
+    expect(enqueueUpload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachmentId: P,
+        previousAttachmentId: R,
+        publishId: "publish-2",
+      }),
+    );
+  });
+
+  it("a transport failure under a still-reachable verdict rethrows", async () => {
+    const failure = new Error("Network Error");
+    uploadFile.mockRejectedValue(failure);
+
+    await expect(
+      publishDiagramOrQueue(svgFile(), target, excalidraw(R)),
+    ).rejects.toBe(failure);
+    expect(enqueueUpload).not.toHaveBeenCalled();
   });
 });
 
-describe("saveExcalidrawOrQueue — dangling attachment id", () => {
-  const missingTarget = () =>
-    Object.assign(new Error("Not Found"), {
-      response: {
-        status: 404,
-        data: { message: "Existing attachment to overwrite not found" },
-      },
-    });
-
-  const uploadedAttachment = {
-    id: "new-server-id",
-    fileName: "diagram.excalidraw.svg",
-    fileSize: 6,
-    mimeType: "image/svg+xml",
-    updatedAt: new Date().toISOString(),
-  };
-
-  it("re-uploads as a new attachment and re-points the node", async () => {
-    // The copy-to-space case: the node points at an id the server never
-    // received, so the overwrite can only ever 404. Upstream left the diagram
-    // permanently unsaveable and said nothing.
-    uploadFile
-      .mockRejectedValueOnce(missingTarget())
-      .mockResolvedValueOnce(uploadedAttachment);
-
-    const result = await saveExcalidrawOrQueue({
-      file: svgFile(),
-      pageId: "page-1",
-      attachmentId: "dangling-id",
-    });
-
-    expect(uploadFile).toHaveBeenNthCalledWith(
-      1,
-      expect.anything(),
-      "page-1",
-      "dangling-id",
-    );
-    // The retry must not send the dangling id again.
-    expect(uploadFile).toHaveBeenNthCalledWith(2, expect.anything(), "page-1");
-    expect(result.queued).toBe(false);
-    expect(result.attrs?.attachmentId).toBe("new-server-id");
-  });
-
-  it("repairs the 400 twin (an attachment owned by another page)", async () => {
-    uploadFile
-      .mockRejectedValueOnce(
-        Object.assign(new Error("Bad Request"), {
-          response: {
-            status: 400,
-            data: { message: "File attachment does not match" },
-          },
-        }),
-      )
-      .mockResolvedValueOnce(uploadedAttachment);
-
-    const result = await saveExcalidrawOrQueue({
-      file: svgFile(),
-      pageId: "page-1",
-      attachmentId: "other-pages-id",
-    });
-
-    expect(result.attrs?.attachmentId).toBe("new-server-id");
-  });
-
-  it("does not repair a refusal — those still rethrow and keep the record", async () => {
-    readUploadRecord.mockResolvedValue({
-      attachmentId: "real-id",
-      mode: "overwrite",
-      status: "pending",
-    });
-    const refusal = Object.assign(new Error("Forbidden"), {
-      response: { status: 403, data: { message: "Forbidden" } },
-    });
-    uploadFile.mockRejectedValue(refusal);
-
-    await expect(
-      saveExcalidrawOrQueue({
-        file: svgFile(),
-        pageId: "page-1",
-        attachmentId: "real-id",
-      }),
-    ).rejects.toBe(refusal);
-
-    expect(uploadFile).toHaveBeenCalledTimes(1);
-    expect(deleteUploadRecord).not.toHaveBeenCalled();
-  });
-
-  it("still queues on a transport failure rather than forking an attachment", async () => {
-    // `isMissingOverwriteTarget` is checked first, so it must not swallow the
-    // offline case: no `response` at all means the network died, and the save
-    // belongs in the outbox under its existing id.
+describe("diagramDraftsUnreachable", () => {
+  it("is true only for Excalidraw in a queueing session", () => {
     shouldQueueUploadsOffline.mockReturnValue(true);
-    uploadFile.mockRejectedValue(new Error("Network Error"));
+    expect(diagramDraftsUnreachable("excalidraw")).toBe(true);
+    expect(diagramDraftsUnreachable("drawio")).toBe(false);
 
-    const result = await saveExcalidrawOrQueue({
-      file: svgFile(),
-      pageId: "page-1",
-      attachmentId: "real-id",
-    });
-
-    expect(result.queued).toBe(true);
-    expect(enqueueUpload).toHaveBeenCalledWith(
-      expect.objectContaining({ attachmentId: "real-id", mode: "overwrite" }),
-    );
-  });
-
-  it("deletes a superseded queued record after repairing", async () => {
-    readUploadRecord.mockResolvedValue({
-      attachmentId: "dangling-id",
-      mode: "overwrite",
-      status: "pending",
-    });
-    uploadFile
-      .mockRejectedValueOnce(missingTarget())
-      .mockResolvedValueOnce(uploadedAttachment);
-
-    await saveExcalidrawOrQueue({
-      file: svgFile(),
-      pageId: "page-1",
-      attachmentId: "dangling-id",
-    });
-
-    // The record's id names an attachment that does not exist, so replaying it
-    // could only 404 forever; the drawing it held was just uploaded.
-    expect(deleteUploadRecord).toHaveBeenCalledWith("dangling-id");
+    shouldQueueUploadsOffline.mockReturnValue(false);
+    expect(diagramDraftsUnreachable("excalidraw")).toBe(false);
   });
 });

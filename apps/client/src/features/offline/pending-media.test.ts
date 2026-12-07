@@ -82,11 +82,12 @@ describe("uploadedNodeAttrs", () => {
     });
   });
 
-  it("derives the excalidraw ?t= from the server's updatedAt", () => {
-    const attrs = uploadedNodeAttrs("excalidraw", uploaded);
-    expect(attrs.src).toBe(
-      `/api/files/real-id/photo.png?t=${new Date(uploaded.updatedAt!).getTime()}`,
-    );
+  it("rewrites excalidraw to upstream's version URL — versions are immutable, no ?t=", () => {
+    const attrs = uploadedNodeAttrs("excalidraw", {
+      ...uploaded,
+      fileName: "my sketch.excalidraw.svg",
+    });
+    expect(attrs.src).toBe("/api/files/real-id/my%20sketch.excalidraw.svg");
   });
 
   it("never includes layout attrs, so a merge cannot clobber width or align", () => {

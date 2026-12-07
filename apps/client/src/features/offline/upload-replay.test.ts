@@ -1,8 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
-  purgeCachedAttachment,
   replayUploadPass,
-  type CacheStorageLike,
+  type ExcalidrawPublish,
   type UploadReplayDeps,
   type UploadReplaySummary,
 } from "./upload-replay";
@@ -39,19 +38,16 @@ interface Harness {
     fileName: string;
     fileSize: number;
     pageId: string;
-    attachmentId?: string;
+    diagram?: ExcalidrawPublish;
   }>;
   published: Array<readonly UploadOutboxRecord[]>;
   rewrites: string[];
-  purged: string[];
 }
 
 function harness(
   records: UploadOutboxRecord[],
   options: {
-    uploadResult?: (r: {
-      attachmentId?: string;
-    }) => Promise<UploadedAttachmentInfo>;
+    uploadResult?: () => Promise<UploadedAttachmentInfo>;
     rewriteOutcome?: RewriteOutcome;
     isOnline?: () => boolean;
   } = {},
@@ -60,7 +56,6 @@ function harness(
   const uploads: Harness["uploads"] = [];
   const published: Harness["published"] = [];
   const rewrites: string[] = [];
-  const purged: string[] = [];
 
   const deps: UploadReplayDeps = {
     listUploadRecords: async () => [...store.values()],
@@ -75,9 +70,14 @@ function harness(
       if (existing) store.set(id, { ...existing, blocked: { reason, at: 9 } });
     },
     deleteUploadRecord: async (id) => void store.delete(id),
-    upload: async (file, pageId, attachmentId) => {
-      uploads.push({ fileName: file.name, fileSize: file.size, pageId, attachmentId });
-      if (options.uploadResult) return options.uploadResult({ attachmentId });
+    deleteSettledUpload: async (seen) => {
+      const current = store.get(seen.attachmentId);
+      if (current?.status === "uploaded" && current.updatedAt === seen.updatedAt)
+        store.delete(seen.attachmentId);
+    },
+    upload: async (file, pageId, diagram) => {
+      uploads.push({ fileName: file.name, fileSize: file.size, pageId, diagram });
+      if (options.uploadResult) return options.uploadResult();
       return {
         id: "server-id",
         fileName: file.name,
@@ -85,17 +85,22 @@ function harness(
         mimeType: file.type,
       };
     },
-    attemptRewrite: (r) => {
+    ensurePublishId: async (id) => {
+      const existing = store.get(id)!;
+      const publishId = existing.publishId ?? `minted-for-${id}`;
+      store.set(id, { ...existing, publishId });
+      return publishId;
+    },
+    attemptRewrite: async (r) => {
       rewrites.push(r.attachmentId);
       return options.rewriteOutcome ?? "unavailable";
     },
-    purgeCachedFile: async (attachmentId) => void purged.push(attachmentId),
     isOnline: options.isOnline ?? (() => true),
     publish: (records) => void published.push(records),
     log: () => {},
   };
 
-  return { deps, store, uploads, published, rewrites, purged };
+  return { deps, store, uploads, published, rewrites };
 }
 
 describe("replayUploadPass", () => {
@@ -111,18 +116,88 @@ describe("replayUploadPass", () => {
     expect(summary).toMatchObject({ attempted: 2, uploaded: 2, deferred: 0 });
   });
 
-  it("sends the attachment id only for overwrites — placeholders never reach the server", async () => {
+  it("uploads media plainly and Excalidraw as a version of its real predecessor", async () => {
     const h = harness([
-      record("real-id", { mode: "overwrite", kind: "excalidraw" }),
-      record("placeholder-id", { mode: "create" }),
+      record("media", { createdAt: 1 }),
+      record("new-diagram", {
+        createdAt: 2,
+        kind: "excalidraw",
+        nodeType: "excalidraw",
+        publishId: "publish-1",
+      }),
+      record("edited-diagram", {
+        createdAt: 3,
+        kind: "excalidraw",
+        nodeType: "excalidraw",
+        previousAttachmentId: "real-id",
+        publishId: "publish-2",
+      }),
     ]);
 
     await replayUploadPass(true, h.deps);
 
-    expect(h.uploads.map((u) => u.attachmentId).sort()).toEqual([
-      "real-id",
+    // A placeholder id is never sent: it names nothing on the server.
+    expect(h.uploads.map((u) => u.diagram)).toEqual([
       undefined,
-    ].sort());
+      { previousAttachmentId: undefined, publishId: "publish-1" },
+      { previousAttachmentId: "real-id", publishId: "publish-2" },
+    ]);
+    // A record with its own publish id is not given another.
+    expect(h.store.get("edited-diagram")?.publishId).toBe("publish-2");
+  });
+
+  it("uploads a replay-only copy as its own version, then deletes it without a rewrite", async () => {
+    const h = harness(
+      [
+        record("copy", {
+          createdAt: 1,
+          kind: "excalidraw",
+          nodeType: "excalidraw",
+          previousAttachmentId: "real-id",
+          publishId: "publish-1",
+          replayOnly: true,
+        }),
+        record("real-id", {
+          createdAt: 2,
+          kind: "excalidraw",
+          nodeType: "excalidraw",
+          previousAttachmentId: "real-id",
+          publishId: "publish-2",
+        }),
+      ],
+      { rewriteOutcome: "unavailable" },
+    );
+
+    const summary = await replayUploadPass(true, h.deps);
+
+    expect(h.uploads.map((u) => u.diagram)).toEqual([
+      { previousAttachmentId: "real-id", publishId: "publish-1" },
+      { previousAttachmentId: "real-id", publishId: "publish-2" },
+    ]);
+    expect(summary.uploaded).toBe(2);
+    expect(h.store.has("copy")).toBe(false);
+    expect(h.rewrites).toEqual(["real-id"]);
+    expect(h.store.get("real-id")?.status).toBe("uploaded");
+  });
+
+  it("a newer save written while the rewrite ran (another tab) survives the settle", async () => {
+    const h = harness([record("real-id", { kind: "excalidraw", nodeType: "excalidraw" })]);
+    h.deps.attemptRewrite = async (r) => {
+      h.store.set(r.attachmentId, {
+        ...h.store.get(r.attachmentId)!,
+        status: "pending",
+        uploaded: undefined,
+        updatedAt: 99,
+      });
+      return "rewritten";
+    };
+
+    await replayUploadPass(true, h.deps);
+
+    expect(h.store.get("real-id")).toMatchObject({
+      status: "pending",
+      updatedAt: 99,
+    });
   });
 
   it("keeps a create record after upload when the page is not open (deferred rewrite)", async () => {
@@ -147,66 +222,67 @@ describe("replayUploadPass", () => {
     expect(h.store.has("p1")).toBe(false);
   });
 
-  it("deletes an overwrite record even without a rewrite — the node already points at the real id", async () => {
-    const h = harness(
-      [record("real-id", { mode: "overwrite", kind: "excalidraw" })],
-      { rewriteOutcome: "unavailable" },
-    );
+  describe("a legacy overwrite record (written before diagrams were versioned)", () => {
+    const legacy = () =>
+      record("real-id", {
+        mode: "overwrite",
+        kind: "excalidraw",
+        nodeType: "excalidraw",
+      });
 
-    await replayUploadPass(true, h.deps);
+    it("publishes a new version of the id it is keyed by, with a publish id persisted first", async () => {
+      const h = harness([legacy()]);
+      let storedAtUpload: string | undefined;
+      const original = h.deps.upload;
+      h.deps.upload = async (file, pageId, diagram) => {
+        storedAtUpload = h.store.get("real-id")?.publishId;
+        return original(file, pageId, diagram);
+      };
 
-    expect(h.store.has("real-id")).toBe(false);
-  });
+      await replayUploadPass(true, h.deps);
 
-  it("purges the SW files cache when an overwrite is deleted without a rewrite (F3)", async () => {
-    // The cache can hold the diagram's PRE-save bytes under the node's URL;
-    // with the record gone, an offline reopen would be handed a stale scene as
-    // an editable base whose next save clobbers the user's own newer version.
-    const h = harness(
-      [record("real-id", { mode: "overwrite", kind: "excalidraw" })],
-      { rewriteOutcome: "unavailable" },
-    );
-
-    await replayUploadPass(true, h.deps);
-
-    expect(h.purged).toEqual(["real-id"]);
-    expect(h.store.has("real-id")).toBe(false);
-  });
-
-  it("purges the SW files cache on the rewritten-overwrite path too", async () => {
-    const h = harness(
-      [record("real-id", { mode: "overwrite", kind: "excalidraw" })],
-      { rewriteOutcome: "rewritten" },
-    );
-
-    await replayUploadPass(true, h.deps);
-
-    expect(h.purged).toEqual(["real-id"]);
-  });
-
-  it("does not purge for create records — their placeholder URL was never network-cached", async () => {
-    const h = harness([record("p1", { mode: "create" })], {
-      rewriteOutcome: "rewritten",
+      expect(h.uploads[0].diagram).toEqual({
+        previousAttachmentId: "real-id",
+        publishId: "minted-for-real-id",
+      });
+      // On the record before the upload went out, so a retry dedupes.
+      expect(storedAtUpload).toBe("minted-for-real-id");
     });
 
-    await replayUploadPass(true, h.deps);
+    it("is KEPT as uploaded when the page is not open — the node still points at the old version", async () => {
+      const h = harness([legacy()], { rewriteOutcome: "unavailable" });
 
-    expect(h.purged).toEqual([]);
+      await replayUploadPass(true, h.deps);
+
+      expect(h.store.get("real-id")).toMatchObject({
+        status: "uploaded",
+        uploaded: { id: "server-id" },
+      });
+    });
+
+    it("is deleted once the rewrite re-points the node at the new version", async () => {
+      const h = harness([legacy()], { rewriteOutcome: "rewritten" });
+
+      await replayUploadPass(true, h.deps);
+
+      expect(h.rewrites).toEqual(["real-id"]);
+      expect(h.store.has("real-id")).toBe(false);
+    });
   });
 
   it("skips a record deleted between the snapshot and its turn (F5)", async () => {
     // The user saved the same diagram directly online mid-pass; the online
-    // repair path withdrew the record. Uploading the snapshot's blob would
-    // replay OLD bytes over their newer server version.
+    // save retired the record. Uploading the snapshot's blob would publish
+    // OLD bytes as a newer version than theirs.
     const h = harness([
       record("a", { createdAt: 1 }),
       record("b", { createdAt: 2, mode: "overwrite" }),
     ]);
     const original = h.deps.upload;
-    h.deps.upload = async (file, pageId, attachmentId) => {
+    h.deps.upload = async (file, pageId, diagram) => {
       // While "a" uploads, "b" is settled elsewhere and deleted.
       h.store.delete("b");
-      return original(file, pageId, attachmentId);
+      return original(file, pageId, diagram);
     };
 
     const summary = await replayUploadPass(true, h.deps);
@@ -221,7 +297,7 @@ describe("replayUploadPass", () => {
       record("b", { createdAt: 2, blob: new Blob(["old"]), updatedAt: 2 }),
     ]);
     const original = h.deps.upload;
-    h.deps.upload = async (file, pageId, attachmentId) => {
+    h.deps.upload = async (file, pageId, diagram) => {
       if (h.store.get("b")?.updatedAt === 2) {
         // While "a" uploads, the user re-saves "b" with a bigger blob.
         h.store.set("b", {
@@ -230,7 +306,7 @@ describe("replayUploadPass", () => {
           updatedAt: 99,
         });
       }
-      return original(file, pageId, attachmentId);
+      return original(file, pageId, diagram);
     };
 
     const summary = await replayUploadPass(true, h.deps);
@@ -308,14 +384,14 @@ describe("replayUploadPass", () => {
     // must be replayed, not marked done.
     const h = harness([record("p1", { updatedAt: 1 })]);
     const original = h.deps.upload;
-    h.deps.upload = async (file, pageId, attachmentId) => {
+    h.deps.upload = async (file, pageId, diagram) => {
       const existing = h.store.get("p1")!;
       h.store.set("p1", {
         ...existing,
         blob: new Blob(["newer"]),
         updatedAt: 99,
       });
-      return original(file, pageId, attachmentId);
+      return original(file, pageId, diagram);
     };
 
     const summary = await replayUploadPass(true, h.deps);
@@ -368,60 +444,5 @@ describe("replayUploadPass", () => {
       deferred: 0,
     });
     expect(h.published).toHaveLength(0);
-  });
-});
-
-describe("purgeCachedAttachment", () => {
-  function fakeCacheStorage(urls: string[]): CacheStorageLike & {
-    deleted: string[];
-    opened: string[];
-  } {
-    const deleted: string[] = [];
-    const opened: string[] = [];
-    return {
-      deleted,
-      opened,
-      open: async (name) => {
-        opened.push(name);
-        return {
-          keys: async () => urls.map((url) => ({ url })),
-          delete: async (request: { url: string }) => {
-            deleted.push(request.url);
-            return true;
-          },
-        };
-      },
-    };
-  }
-
-  // Server ids are uuid7; the path matcher requires a hex-shaped id, so the
-  // fixtures use one (a non-hex id like "real-id" is correctly not matched).
-  const ID = "01912345-6789-7abc-8def-0123456789ab";
-
-  it("deletes every cached variant of the attachment's URL, query strings included", async () => {
-    const storage = fakeCacheStorage([
-      `https://docs.example.com/api/files/${ID}/diagram.excalidraw.svg?t=111`,
-      `https://docs.example.com/api/files/${ID}/diagram.excalidraw.svg?t=222`,
-      "https://docs.example.com/api/files/01919999-0000-7000-8000-000000000000/photo.png",
-    ]);
-
-    await purgeCachedAttachment(ID, storage);
-
-    expect(storage.opened).toEqual(["docmost-offline-files-v1"]);
-    expect(storage.deleted).toEqual([
-      `https://docs.example.com/api/files/${ID}/diagram.excalidraw.svg?t=111`,
-      `https://docs.example.com/api/files/${ID}/diagram.excalidraw.svg?t=222`,
-    ]);
-  });
-
-  it("survives a missing or throwing Cache Storage", async () => {
-    await expect(purgeCachedAttachment("real-id", null)).resolves.toBeUndefined();
-    await expect(
-      purgeCachedAttachment("real-id", {
-        open: async () => {
-          throw new Error("blocked");
-        },
-      }),
-    ).resolves.toBeUndefined();
   });
 });

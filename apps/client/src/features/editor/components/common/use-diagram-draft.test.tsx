@@ -17,6 +17,7 @@ vi.mock("@/features/attachments/services/diagram-service", () => ({
   discardDiagramDraft: vi.fn(async () => {}),
 }));
 vi.mock("./diagram-save-error", () => ({ notifyDiagramSaveError: vi.fn() }));
+vi.mock("@/i18n", () => ({ default: { t: (key: string) => key } }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (s: string) => s }),
 }));

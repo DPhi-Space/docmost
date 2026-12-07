@@ -4,7 +4,12 @@ import { v7 as uuid7 } from "uuid";
 import { Text } from "@mantine/core";
 import { modals } from "@mantine/modals";
 import { useTranslation } from "react-i18next";
-import { uploadFile } from "@/features/page/services/page-service";
+import {
+  diagramDraftsUnreachable,
+  publishDiagramOrQueue,
+  publishedDiagramSrc,
+  useHoldDiagramRewrites,
+} from "@/features/offline/offline-uploads";
 import {
   discardDiagramDraft,
   writeDiagramDraft,
@@ -39,6 +44,7 @@ export function useDiagramDraft({ session, onClose }: DiagramEditorProps) {
   const publishId = useRef(session.publishId);
   const closed = useRef(false);
   const { type, draftId, ...target } = session.draft;
+  useHoldDiagramRewrites(session.previousAttachmentId);
 
   const markChanged = () => {
     generation.current++;
@@ -79,7 +85,7 @@ export function useDiagramDraft({ session, onClose }: DiagramEditorProps) {
   }
 
   const autosave = (exportSvg: ExportSvg) => {
-    if (!pending()) return;
+    if (!pending() || diagramDraftsUnreachable(type)) return;
     const version = generation.current;
     const id = getPublishId();
     void queue
@@ -103,13 +109,13 @@ export function useDiagramDraft({ session, onClose }: DiagramEditorProps) {
           const file = await svgStringToFile(svg, session.fileName);
           try {
             session.update();
-            const attachment = await uploadFile(file, target, {
+            const attachment = await publishDiagramOrQueue(file, target, {
               type,
               previousAttachmentId: session.previousAttachmentId,
               publishId: id,
             });
             session.update({
-              src: `/api/files/${attachment.id}/${encodeURIComponent(attachment.fileName)}`,
+              src: publishedDiagramSrc(attachment),
               title: attachment.fileName,
               size: attachment.fileSize,
               attachmentId: attachment.id,

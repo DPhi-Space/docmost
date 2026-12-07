@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   blockedUploads,
   clearUploadOutbox,
+  deleteSettledUpload,
   deleteUploadRecord,
   enqueueUpload,
   isUploadOutboxRecord,
@@ -9,7 +10,11 @@ import {
   markUploadBlocked,
   markUploadUploaded,
   newPlaceholderAttachmentId,
+  ensurePublishId,
+  isPlaceholderAttachmentId,
+  preserveAsReplayOnly,
   pendingFileSrc,
+  publishedPredecessor,
   readUploadOutbox,
   readUploadRecord,
   selectUploadsToReplay,
@@ -28,6 +33,9 @@ function memoryBackend(): UploadOutboxBackend & {
     get: async (key) => map.get(key),
     set: async (key, value) => void map.set(key, value),
     del: async (key) => void map.delete(key),
+    deleteIf: async (key, matches) => {
+      if (matches(map.get(key))) map.delete(key);
+    },
     entries: async () => [...map.entries()],
     clear: async () => map.clear(),
   };
@@ -41,6 +49,7 @@ function failingBackend(): UploadOutboxBackend {
     get: boom as UploadOutboxBackend["get"],
     set: boom as UploadOutboxBackend["set"],
     del: boom,
+    deleteIf: boom,
     entries: boom as UploadOutboxBackend["entries"],
     clear: boom,
   };
@@ -82,7 +91,7 @@ describe("enqueueUpload", () => {
     });
   });
 
-  it("replaces the blob but keeps createdAt, mode and nodeType on a re-save", async () => {
+  it("replaces the blob, keeps mode and nodeType, and requeues at the back on a re-save", async () => {
     await enqueueUpload(input(), backend, 1_000);
     const newerBlob = blob("v2");
     await enqueueUpload(
@@ -92,7 +101,7 @@ describe("enqueueUpload", () => {
     );
 
     const record = backend.map.get("att-1")!;
-    expect(record.createdAt).toBe(1_000);
+    expect(record.createdAt).toBe(5_000);
     expect(record.updatedAt).toBe(5_000);
     // Identity fields survive: the first enqueue decided what this record is.
     expect(record.mode).toBe("overwrite");
@@ -160,6 +169,8 @@ describe("markUploadUploaded", () => {
     );
 
     expect(backend.map.get("att-1")!.status).toBe("pending");
+    // The newer Excalidraw save continues from the version that just landed.
+    expect(backend.map.get("att-1")!.previousAttachmentId).toBe("real");
   });
 
   it("no-ops on a record deleted in the meantime", async () => {
@@ -339,5 +350,185 @@ describe("isUploadOutboxRecord", () => {
         fileName: "f",
       }),
     ).toBe(true);
+  });
+});
+
+describe("publishedPredecessor", () => {
+  const base = {
+    attachmentId: "placeholder-1",
+    pageId: "page-1",
+    kind: "excalidraw",
+    nodeType: "excalidraw",
+    blob: blob(),
+    fileName: "d.excalidraw.svg",
+    mimeType: "image/svg+xml",
+    createdAt: 1,
+    updatedAt: 1,
+    status: "pending",
+  } as const;
+
+  it("is the version a placeholder record continues from — never the placeholder", () => {
+    expect(
+      publishedPredecessor({
+        ...base,
+        mode: "create",
+        previousAttachmentId: "real-id",
+      }),
+    ).toBe("real-id");
+    expect(publishedPredecessor({ ...base, mode: "create" })).toBeUndefined();
+  });
+
+  it("is the id a legacy overwrite record is keyed by, until a re-save stores one", () => {
+    expect(
+      publishedPredecessor({ ...base, attachmentId: "real-id", mode: "overwrite" }),
+    ).toBe("real-id");
+    expect(
+      publishedPredecessor({
+        ...base,
+        attachmentId: "real-id",
+        mode: "overwrite",
+        previousAttachmentId: "later-id",
+      }),
+    ).toBe("later-id");
+  });
+
+  it("prefers what was already uploaded for the record", () => {
+    expect(
+      publishedPredecessor({
+        ...base,
+        mode: "create",
+        previousAttachmentId: "real-id",
+        status: "uploaded",
+        uploaded: {
+          id: "uploaded-id",
+          fileName: "d.excalidraw.svg",
+          fileSize: 1,
+          mimeType: "image/svg+xml",
+        },
+      }),
+    ).toBe("uploaded-id");
+  });
+});
+
+describe("enqueueUpload — diagram lineage", () => {
+  it("stores the predecessor and publish id with the blob", async () => {
+    const backend = memoryBackend();
+    await enqueueUpload(
+      input({
+        attachmentId: "placeholder-1",
+        mode: "create",
+        previousAttachmentId: "real-id",
+        publishId: "publish-1",
+      }),
+      backend,
+    );
+    expect(await readUploadRecord("placeholder-1", backend)).toMatchObject({
+      previousAttachmentId: "real-id",
+      publishId: "publish-1",
+    });
+  });
+});
+
+describe("isPlaceholderAttachmentId", () => {
+  it("tells a client placeholder from a server id", () => {
+    expect(isPlaceholderAttachmentId(newPlaceholderAttachmentId())).toBe(true);
+    expect(
+      isPlaceholderAttachmentId("0191aaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa"),
+    ).toBe(false);
+  });
+});
+
+describe("ensurePublishId", () => {
+  it("persists a new id once and returns the stored one afterwards", async () => {
+    const backend = memoryBackend();
+    await enqueueUpload(input({ attachmentId: "legacy" }), backend);
+    let n = 0;
+    const mint = () => `id-${++n}`;
+
+    expect(await ensurePublishId("legacy", mint, backend)).toBe("id-1");
+    expect(backend.map.get("legacy")!.publishId).toBe("id-1");
+    expect(await ensurePublishId("legacy", mint, backend)).toBe("id-1");
+  });
+
+  it("still returns an id when the store fails", async () => {
+    expect(await ensurePublishId("x", () => "id", failingBackend())).toBe("id");
+  });
+});
+
+describe("preserveAsReplayOnly", () => {
+  it("copies the blob to a fresh key with its own predecessor, ahead of the newer save", async () => {
+    const backend = memoryBackend();
+    // A legacy overwrite record: its predecessor is its key, which the copy
+    // does not share, so it must be written out explicitly.
+    await enqueueUpload(
+      input({ attachmentId: "real-id", publishId: "publish-1", blob: blob("old") }),
+      backend,
+      1_000,
+    );
+    const original = backend.map.get("real-id")!;
+
+    expect(await preserveAsReplayOnly(original, backend)).toBe(true);
+    await enqueueUpload(input({ attachmentId: "real-id", blob: blob("new") }), backend, 2_000);
+
+    const copy = [...backend.map.values()].find((r) => r.replayOnly)!;
+    expect(copy.attachmentId).not.toBe("real-id");
+    expect(copy).toMatchObject({
+      previousAttachmentId: "real-id",
+      publishId: "publish-1",
+      status: "pending",
+      blob: original.blob,
+    });
+    expect(
+      selectUploadsToReplay([...backend.map.values()], { includeBlocked: true }).map(
+        (r) => r.replayOnly ?? false,
+      ),
+    ).toEqual([true, false]);
+  });
+
+  it("reports a failed write", async () => {
+    const backend = memoryBackend();
+    await enqueueUpload(input(), backend);
+    expect(
+      await preserveAsReplayOnly(backend.map.get("att-1")!, failingBackend()),
+    ).toBe(false);
+  });
+});
+
+describe("deleteSettledUpload", () => {
+  const landed = { id: "real", fileName: "f.svg", fileSize: 9, mimeType: "image/svg+xml" };
+
+  it("deletes the record it was given", async () => {
+    const backend = memoryBackend();
+    await enqueueUpload(input(), backend, 1_000);
+    await markUploadUploaded("att-1", landed, 1_000, backend);
+    const seen = backend.map.get("att-1")!;
+
+    await deleteSettledUpload(seen, backend);
+
+    expect(backend.map.has("att-1")).toBe(false);
+  });
+
+  it("keeps a newer pending save written under the same key after it was read", async () => {
+    const backend = memoryBackend();
+    await enqueueUpload(input(), backend, 1_000);
+    await markUploadUploaded("att-1", landed, 1_000, backend);
+    const seen = backend.map.get("att-1")!;
+    // Another tab re-saves the diagram before the settle deletes.
+    await enqueueUpload(input({ blob: blob("newer") }), backend, 2_000);
+
+    await deleteSettledUpload(seen, backend);
+
+    expect(backend.map.get("att-1")).toMatchObject({
+      status: "pending",
+      updatedAt: 2_000,
+    });
+  });
+
+  it("never throws", async () => {
+    const backend = memoryBackend();
+    await enqueueUpload(input(), backend);
+    await expect(
+      deleteSettledUpload(backend.map.get("att-1")!, failingBackend()),
+    ).resolves.toBeUndefined();
   });
 });
