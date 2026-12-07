@@ -20,6 +20,7 @@ export class ApiKeyRepo {
   private baseFields: Array<keyof ApiKey> = [
     'id',
     'name',
+    'scopes',
     'creatorId',
     'workspaceId',
     'expiresAt',
