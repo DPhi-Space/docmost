@@ -30,7 +30,19 @@ On top of the `v0.98.1` base:
   Upstream's `code-block-view.tsx` now tracks selection (and hides the source) only for mermaid
   (`isMermaid`); the fork replaces that with `isDiagram` = mermaid or `d2`.
 - `local docker compose` — `docker-compose.local.yml` for local build/run
-- `feat: enable API keys / REST API (#6)` — native (non-EE) api-key backend
+- `feat: enable API keys / REST API (#6)` — native (non-EE) api-key backend (`core/api-key`).
+  Since v0.98 it implements upstream's key **scopes**: `validateApiKey` returns `{ user, workspace,
+  apiKey: { id, scopes } }`, the shape upstream's `JwtAuthGuard` reads — **without
+  `apiKey.scopes` every key request is refused**, REST and `/mcp` alike (`fork-v0.98.1-1` shipped
+  exactly that; pinned by `api-key-scope-enforcement.spec.ts`, real strategy → real guard). Create
+  stores the client's `scopes` (write implies read; omitted ⇒ read+write) as a **plain array**:
+  postgres.js serializes jsonb itself, and `JSON.stringify` would store a jsonb string.
+  `expiresAt` is required and at most 3 years ahead, like the client. Create, rename and revoke
+  are `@RequireSessionAuth()`, so a leaked key cannot mint keys that outlive its revocation. A
+  read-only key reaches only routes marked `@ApiKeyScope('read')` / `@OAuthScope('read')`, listed
+  in `common/guards/api-key-read-routes.spec.ts`; the fork's own marked routes are `/mcp`,
+  `POST /templates`, `POST /templates/info`, `POST /personal-space/info` and `POST /docx-export`.
+  Mark any new fork read route and add it to that list.
 - `feat: unlock natively-implemented EE feature flags (#8)` — flips license flags whose
   enforcement already ships natively (see `license-check.service.ts` `FORK_ENABLED_FEATURES`)
 - `fix: D2 diagram rendering — serialize shared instance + readable compile errors (#7)`
@@ -76,6 +88,11 @@ On top of the `v0.98.1` base:
 - `feat: native OIDC sign-in (#66)` — one env-configured OIDC provider (`core/oidc`), our own
   "Sign in with SSO" button and RP-initiated logout; no EE endpoints, no `auth_providers` rows, no
   migration. See **Native OIDC sign-in** below.
+- `fix(templates): serve the v0.98 template client natively` — see **Templates** below.
+- `feat: unlock export controls`, `feat: native DOCX page export`, `feat: native access overview
+  endpoints`, `feat: native announcements backend` — see the sections of the same names below.
+  Each is a server module (or route) behind the shipped EE client plus one flag in
+  `FORK_ENABLED_FEATURES`; no client, schema or dependency changes.
 - other commits not mentioned here
 
 Dropped in the v0.98.1 rebase because upstream now covers them: native comment resolution
@@ -118,6 +135,14 @@ no new content handling exists in the MCP module.
 migration) turns the write tools on. Both live under the same settings namespace, are written
 by `WorkspaceService.updateWorkspace` via `updateAiSettings`, and are licence-gated on the same
 `Feature.MCP`. The client switch pair is in `apps/client/src/ee/ai/components/mcp-settings.tsx`.
+
+**A third gate: the API key's scope.** The `/mcp` handlers are API-key *read* routes, so read-only
+keys get in. `McpController` passes the key's scopes (`undefined` for a cookie session) to
+`buildServer`, which registers the write tools only when `settings.ai.mcpWrite` is on **and** the
+key holds `write`; `requireWriteEnabled` re-checks both on every write call. `get_page` /
+`get_comments` use `PageAccessService.validateCanView` (page-level restrictions, as REST), and
+every MCP page lookup reports a trashed page as not found — deliberately unlike REST
+`/pages/info`, which serves the trash UI.
 
 **Where enforcement lives.** Both layers are inside `McpService` — deliberately *not* in
 `McpController` — because the service's public tool methods are the only tested seam
@@ -894,6 +919,16 @@ retries append a short nanoid suffix — personal-space names collide by nature 
 workspace). Its output is asserted against `CreateSpaceDto`'s slug regex by test, since nothing
 else validates a server-generated slug.
 
+**A trashed personal space blocks creating a new one.** v0.98 added space trash.
+`findPersonalSpace` skips trashed spaces but the unique index covers only live ones, so a second
+space created while the first sits in the trash made the first unrestorable ("This person already
+has a personal space") until the trash cleanup purged it. `personal-space/create` therefore refuses
+with "Your personal space is in the trash. Ask a workspace admin to restore it"
+(`findTrashedPersonalSpace`). `info` still returns null for a trashed space — the client knows only
+"has one" or "create one" — so the member sees "Create personal space" and gets that message.
+Restoring needs the workspace-level Manage/Space ability, so only an admin can, from Spaces → Trash.
+Workspaces that already have a second personal space from before this fix are not repaired.
+
 ### Deliberate non-changes (behaviour you should know about before enabling it)
 
 These are all pre-existing Docmost semantics, kept as-is on purpose:
@@ -960,7 +995,9 @@ an in-memory store):
    the link (logged with user id and sub), unless that user is already linked to a different `sub`
    (NULL `auth_provider_id` means the unique constraint cannot catch this, so the code does);
 3. else create a user: `workspace.emailDomains` applies, default group, email verified, a pending
-   invitation for that email is honoured (role, groups, then deleted), otherwise `member`.
+   invitation for that email is honoured (role, groups, then deleted) **only if it has not
+   expired** (`expiresAt >= now`, upstream's acceptance rule; an expired one is ignored and left
+   for an admin to revoke or resend), otherwise `member`.
    `insertUser` always hashes a password, so the user gets a random, never-disclosed one and
    `has_generated_password = true`. No inviter email, no billing queue (self-hosted only);
 4. a disabled or deleted user, a sub linked to several users, or two email matches ⇒ refused.
@@ -1043,6 +1080,95 @@ new member in the default group, `enforce_sso` blocking password login while OID
 logout ending the Keycloak session (a cross-site `Sec-Fetch-Site` is ignored), a deleted member
 refused through the tombstone link with no account re-created, a deactivated user's session and
 sign-in both refused, 20 logins a minute from one IP without a 429.
+
+## Templates (`core/template`)
+
+Native replacement for the EE template server, unlocked by `Feature.TEMPLATES`. The client is
+upstream's in-repo `apps/client/src/ee/template/*`; only the server was EE. The v0.98 client
+needed four things the v0.97-era module lacked (`/templates/apply`, variable values,
+`permissions.canEdit`, template attachments).
+
+- **Authorization lives in `TemplateAccessService`** (own `TemplateAccessModule`, imported by
+  `TemplateModule` and `AttachmentModule` — `TemplateModule` imports `AttachmentModule`, so the
+  service cannot live there). Read/use: global templates for every member, space templates need
+  space `Read`. Write: global ⇒ workspace admin; space ⇒ space `Edit`, and for non-admins
+  `settings.templates.allowMemberTemplates`. `attachment.controller.ts` calls its
+  `findEditableTemplate` for template uploads, diagram renames and diagram drafts (upstream
+  `require`d the absent EE service and answered 404). `permissions.canEdit` on list/info/create/
+  update must agree with `authorizeWrite` (pinned by a matrix spec).
+- **`/templates/use` creates a page; `/templates/apply` never writes one.** Apply checks template
+  read + `validateCanEdit` on the page (lock included) and returns the filled template, which the
+  client inserts into the live collaborative editor. Use with `parentPageId` applies
+  `pages/create`'s gate (edit on the parent), otherwise space `Create`.
+- **Variables are substituted server-side** (`template-variables.ts`), never added to the page
+  schema (the collab schema would turn them into their names). `variableValues` is keyed by the id
+  of the variable's *first occurrence*, as the client form sends it; blank ⇒ the variable's name,
+  multiline ⇒ `hardBreak`s, select values must be an option, 1,000,000 inserted characters max. A
+  `templateUpdatedAt` that differs from the template answers 409.
+- **Template files are copied, never shared.** Use/apply copy only the files the content
+  references (`findByTemplateId` ∩ `getAttachmentIds`) under new ids and rewrite the content
+  (upstream's `replaceAttachmentIds` / `copyAttachmentsToPage`, best effort: a failed copy is only
+  logged). Deleting a template queues `DELETE_TEMPLATE_ATTACHMENTS`; `attachments.template_id` has
+  no FK, so nothing else removes them. Page copies carry no `template_id` and survive.
+- **List scope:** without a `spaceId` filter, templates of archived spaces are left out except
+  `currentSpaceId` (the picker's current space). Inferred from upstream's space-archive pattern.
+
+## Export controls and DOCX export (`integrations/export`)
+
+Flags `Feature.EXPORT_CONTROLS` and `Feature.DOCX_EXPORT`.
+
+**Export controls needed only the flag.** The workspace and space "Disable export" toggles write
+`settings.export.disabled` (licence-gated on `EXPORT_CONTROLS` when switching on), and
+`PageAccessService.validateCanExport` enforces both levels on `pages/export`, `spaces/export` and
+`docx-export`; the client's `useExportDisabled` disables export, copy-as-markdown and print.
+**It stops downloads, not reads:** `POST /pages/info` with `format: markdown|html`, MCP `get_page`,
+`GET /files/*` and client-side copy/print (UI-gated only) are not gated, and copying a page into a
+space where export is allowed bypasses it.
+
+**DOCX export** is `POST /docx-export {pageId}` (what the shipped export modal calls; pages only,
+no space DOCX), serialized by upstream's vendored `pageNodeToDocxBuffer`
+(`packages/editor-ext/src/lib/prosemirror-docx`). Same gates as `pages/export`. Images embed only
+attachments `resolveAccessibleAttachments` allows (same space, owning page readable); any other
+`src`, external URLs included, is skipped and never fetched.
+
+## Access overview (`core/access-overview`)
+
+The admin "View access" modals for a member and a group. Upstream v0.98 shipped the client and
+every repo query (`SpaceMemberRepo.getUserSpaceAccessPaginated` / `countUserSpaces` /
+`getGroupSpacesPaginated` / `countGroupSpaces`, `GroupRepo.getUserGroupsPaginated` /
+`countUserGroups`); only the five controllers were EE: `POST /users/access/{summary,spaces,groups}`
+and `POST /groups/access/{summary,spaces}`. Unlocks `Feature.ACCESS_OVERVIEW`.
+
+- Authorization is in `AccessOverviewService`: CASL `Manage`/`Member` or `Manage`/`Group`
+  (admin/owner), checked before any lookup; targets are resolved within the workspace (else 404).
+- The repo returns `roles[]` per space; the client wants the highest (`findHighestUserSpaceRole`).
+  Postgres counts arrive as strings and are converted.
+- **Deliberate exposure, kept from upstream:** the overview lists every space the target can
+  reach, **personal spaces included**, even ones the admin cannot open (name, slug, logo, a
+  "Personal space" badge; never content). This is broader than `/users/spaces`.
+
+## Announcements (`core/announcement`)
+
+Admin-authored banners. Upstream shipped the `announcements` table (migration `20261109T211226`),
+its types, the flag and the whole client (`apps/client/src/ee/announcement`); only the endpoints
+were EE. Unlocks `Feature.ANNOUNCEMENTS`; no workspace toggle (the client gates on admin role +
+licence flag).
+
+- **Routes** (`POST /api/announcements/...`): `/` (paginated list, `status` = active | archived |
+  all), `create`, `update`, `archive`, `unarchive`, `delete` — `Manage/Settings` (owner/admin),
+  workspace-scoped lookups. `visible` (any signed-in user) and `public` (`@Public`, workspace from
+  `DomainMiddleware`, audience `everyone` only, nothing on cloud) return `{now, items}`: live
+  announcements starting within 10 minutes, banner fields only.
+- **Status is derived, not stored**: archived = `archived_at` set **or** `ends_at` passed;
+  scheduled = start in the future; otherwise active.
+- **One at a time.** Create, update and unarchive take a per-workspace advisory lock and check the
+  window against every other live announcement. Same start ⇒ 409 `conflict`; a later start that
+  takes over ⇒ 409 `replaces` / `replacedBy` until the client resends `replace: true`, which sets
+  the earlier one's `ends_at` to the new start. These rules are the fork's reading of the client;
+  the EE implementation was not available.
+- **Content is rebuilt on the server** (`normalizeAnnouncementContent`): one paragraph, bold /
+  italic / underline / link marks, links limited to the client's `isSafeAnnouncementHref` set,
+  ≤ 500 characters. Dismissal is client-only (localStorage, keyed by a content fingerprint).
 
 ## Adopting a newer upstream release
 
