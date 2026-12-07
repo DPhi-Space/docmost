@@ -24,7 +24,8 @@ export interface OfflineEditState {
   offlineEditingActive: boolean;
   /**
    * The server accepted the connection and then discarded our updates — a
-   * locked, trashed or newly-restricted page. See `unsynced-changes.ts`.
+   * locked, trashed or newly-restricted page. Nothing sets this any more;
+   * upstream handles `SyncStatus(false)` in `page-editor.tsx`.
    */
   unsyncedChangesWarning: boolean;
   /**

@@ -36,7 +36,8 @@
  * > store as the data, whose it is.**
  *
  * No owner known, or the stamp unwritable? Then this is the logout path: erase
- * everything, including the unsynced edits. That loses work in a case that
+ * everything the fork owns, including the unsynced edits (upstream's per-user
+ * draft databases are still kept). That loses work in a case that
  * should not arise — the owner is recorded on every authenticated boot,
  * unconditionally — and losing work is the lesser failure against handing it to
  * a stranger. `data-ownership.ts` carries the rest of the reasoning and the
@@ -59,7 +60,8 @@
  *
  * Everything else still goes: the dehydrated query cache, the runtime caches
  * (attachments included), every other page's database, every other marker. With
- * nothing pending, the 401 path is byte-for-byte the logout path.
+ * nothing pending, the 401 path is the logout path except that upstream's
+ * per-user draft databases are kept.
  */
 
 import { clearOfflineData, type ClearOfflineDataDeps } from "./clear-offline-data";
@@ -190,7 +192,8 @@ export async function clearOfflineDataOnSessionExpiry(
   const eraseEverything = async () => {
     clearPendingRecovery(storage);
     forgetOfflineDataOwner(storage);
-    await clear();
+    // Upstream's per-user drafts survive a 401 even here; only logout deletes them.
+    await clear({ keepUserDraftDatabases: true });
   };
 
   // Ownership first, before anything is inspected: without it there is no
@@ -221,8 +224,8 @@ export async function clearOfflineDataOnSessionExpiry(
 
   if (pending.readable && pending.records.length === 0 && !outboxHoldsWork) {
     // Nothing on this device that the server does not already have. There is
-    // no work to protect, so the privacy answer wins outright and this is the
-    // logout path exactly.
+    // no work to protect, so the privacy answer wins outright: the logout path,
+    // minus upstream's per-user drafts.
     await eraseEverything();
     return;
   }
@@ -257,6 +260,7 @@ export async function clearOfflineDataOnSessionExpiry(
      */
     preserveDirtyPages: records.length > 0 || preserveAllPages || outboxHoldsWork,
     preserveUploadOutbox: outboxHoldsWork,
+    keepUserDraftDatabases: true,
   });
 
   writePendingRecovery(

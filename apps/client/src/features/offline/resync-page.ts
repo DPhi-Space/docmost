@@ -15,10 +15,10 @@
  * - `provider.unsyncedChanges` is seeded to exactly 1 by `startSync()`
  *   (`resetUnsyncedChanges`, which *assigns* 1 rather than incrementing, so any
  *   count accumulated while the socket was still opening is discarded), and is
- *   decremented only by `SyncStatus(true)`. There is no `false` branch — see
- *   `unsynced-changes.ts`. So the counter reaching zero is the *only* evidence
- *   the server accepted our updates, and a counter pinned above zero on a
- *   completed handshake is the signature of a read-only connection.
+ *   decremented only by `SyncStatus(true)`. There is no `false` branch. So the
+ *   counter reaching zero is the *only* evidence the server accepted our
+ *   updates, and a counter pinned above zero on a completed handshake is the
+ *   signature of a read-only connection.
  *
  * The offline edits themselves ride the handshake: the client answers the
  * server's SyncStep1 with a SyncStep2 containing everything the server lacks.

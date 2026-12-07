@@ -79,7 +79,7 @@ import { useParams, useSearchParams } from "react-router-dom";
 import { extractPageSlugId, platformModifierKey } from "@/lib";
 import { FIVE_MINUTES } from "@/lib/constants.ts";
 import { PageEditMode, type IUser } from "@/features/user/types/user.types.ts";
-import { jwtDecode } from "jwt-decode";
+import { isCollabTokenExpired, useMountCollabRoomOffline } from "@/features/offline/offline-editing";
 import { searchSpotlight } from "@/features/search/constants.ts";
 import { useEditorScroll } from "./hooks/use-editor-scroll";
 import { usePageYdoc } from "./hooks/use-page-ydoc";
@@ -150,7 +150,8 @@ export default function PageEditor({
   const verifiedReadOnly = isLocked && editMode === PageEditMode.Read;
   const canReplayDrafts = editable && !roomDeniedWrite && !isCheckingLock && editMode === PageEditMode.Edit;
   const localDoc = usePageYdoc(pageId, user?.id, onStorageError, canReplayDrafts, verifiedReadOnly);
-  const canMountEditor = Boolean(hasCollabToken && user && localDoc);
+  const mountOffline = useMountCollabRoomOffline(pageId, localDoc?.hasCachedDocument, user?.id);
+  const canMountEditor = Boolean((hasCollabToken || mountOffline) && user && localDoc);
   const showStatic =
     !canMountEditor ||
     !(localDoc.hasCachedDocument || syncedDocument === localDoc.ydoc);
@@ -207,9 +208,7 @@ export default function PageEditor({
   };
 
   const handleAuthenticationFailed = () => {
-    const payload = jwtDecode(collabQuery?.token);
-    const now = Date.now().valueOf() / 1000;
-    const isTokenExpired = now >= payload.exp;
+    const isTokenExpired = isCollabTokenExpired(collabQuery?.token);
     if (isTokenExpired) {
       refetchCollabToken();
     } else {
@@ -231,7 +230,7 @@ export default function PageEditor({
           <HocuspocusRoom
             name={`page.${pageId}`}
             document={localDoc.ydoc}
-            token={collabQuery.token}
+            token={collabQuery?.token}
             flushDelay={500}
             onOpen={() => {
               if (!reconnecting.current) return;

@@ -62,6 +62,20 @@ import { forgetOfflineDataOwner } from "./owner-hint";
 /** y-indexeddb database name for a page: the editor's room name, `page.<pageId>`. */
 const PAGE_DB_PREFIX = "page.";
 
+/**
+ * Upstream's per-account draft cache (`PageDraftCache`): `page.<pageId>.user.<userId>`.
+ * It holds edits the server has not acknowledged yet, and upstream keeps it
+ * across a 401 and deletes it only on explicit logout, so only logout deletes
+ * it here. The name alone does not keep it out of another account's session:
+ * online that is the collab token's `sub` check (`auth-query.tsx`), offline the
+ * owner check in `offline-edit-gate.ts`.
+ */
+const USER_DRAFT_DB = /^page\.[^.]+\.user\.[^.]+$/;
+
+export function isUserDraftDatabase(name: string): boolean {
+  return USER_DRAFT_DB.test(name);
+}
+
 /** Precaches hold build output only — see {@link runtimeCachesToDelete}. */
 const PRECACHE_PREFIX = `${CACHE_PREFIX}precache-`;
 
@@ -71,7 +85,12 @@ const DEFAULT_DELETE_TIMEOUT_MS = 2_000;
 /** The narrow slice of `QueryClient` this module uses. */
 export interface QueryClientLike {
   clear(): void;
-  getQueryCache(): { getAll(): ReadonlyArray<{ queryKey: readonly unknown[] }> };
+  getQueryCache(): {
+    getAll(): ReadonlyArray<{
+      queryKey: readonly unknown[];
+      state?: { data?: unknown };
+    }>;
+  };
 }
 
 export interface ClearOfflineDataDeps {
@@ -126,6 +145,14 @@ export interface ClearOfflineDataDeps {
    */
   preserveUploadOutbox?: boolean;
   /**
+   * Keep upstream's per-user draft databases ({@link isUserDraftDatabase}).
+   * Session expiry and sign-in reconcile pass this; explicit logout does not.
+   * Independent of the other `preserve*` options, and deliberately not counted
+   * as "preserving something" for the owner hint: those databases are scoped
+   * by upstream, not by the fork's ownership stamp.
+   */
+  keepUserDraftDatabases?: boolean;
+  /**
    * Also drop the localStorage owner hint. On by default, because every exit
    * this function serves ends the session; session expiry re-writes it after
    * the fact when it preserves.
@@ -146,9 +173,10 @@ export function pageDatabaseNames(existing: readonly string[]): string[] {
 }
 
 /**
- * Fallback for browsers without `indexedDB.databases()` (Firefox, as of
- * writing): reconstruct the page database names from the query cache, which
- * holds a `["pages", <id>]` entry for every page the session touched.
+ * Fallback for browsers without `indexedDB.databases()`: reconstruct the page
+ * database names from the query cache, which holds a `["pages", <id>]` entry
+ * for every page the session touched — the legacy `page.<id>` name, plus the
+ * cached current user's `page.<id>.user.<userId>` draft database.
  *
  * Those entries are keyed by both UUID and slugId (`page-query.ts:56-64`), so
  * this yields some names that were never real databases — deleting a database
@@ -158,11 +186,19 @@ export function pageDatabaseNames(existing: readonly string[]): string[] {
 export function pageDatabaseNamesFromQueryCache(
   queryClient: QueryClientLike,
 ): string[] {
+  const queries = queryClient.getQueryCache().getAll();
+  const userId = (
+    queries.find((query) => query.queryKey[0] === "currentUser")?.state
+      ?.data as { user?: { id?: unknown } } | undefined
+  )?.user?.id;
   const names = new Set<string>();
-  for (const query of queryClient.getQueryCache().getAll()) {
+  for (const query of queries) {
     const [root, id] = query.queryKey;
     if (root === "pages" && typeof id === "string" && id.length > 0) {
       names.add(`${PAGE_DB_PREFIX}${id}`);
+      if (typeof userId === "string" && userId.length > 0) {
+        names.add(`${PAGE_DB_PREFIX}${id}.user.${userId}`);
+      }
     }
   }
   return [...names];
@@ -205,6 +241,7 @@ export async function clearOfflineData(
     preserveAllPages = false,
     preserveDirtyPages = false,
     preserveUploadOutbox = false,
+    keepUserDraftDatabases = false,
     forgetOwnerHint = forgetOfflineDataOwner,
   } = deps;
 
@@ -246,6 +283,7 @@ export async function clearOfflineData(
           fallbackNames,
           deleteTimeoutMs,
           preservePageIds.map((id) => `${PAGE_DB_PREFIX}${id}`),
+          keepUserDraftDatabases,
         ),
     deleteRuntimeCaches(cacheStorage),
   ]);
@@ -258,6 +296,7 @@ async function deletePageDatabases(
   fallbackNames: readonly string[],
   timeoutMs: number,
   preserveNames: readonly string[] = [],
+  keepUserDrafts = false,
 ): Promise<void> {
   if (!idb) return;
 
@@ -275,6 +314,7 @@ async function deletePageDatabases(
   await Promise.allSettled(
     names
       .filter((name) => !preserved.has(name))
+      .filter((name) => !(keepUserDrafts && isUserDraftDatabase(name)))
       .map((name) => deleteDatabase(idb, name, timeoutMs)),
   );
 }

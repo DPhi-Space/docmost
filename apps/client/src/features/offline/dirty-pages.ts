@@ -2,15 +2,13 @@
  * "Which pages hold edits this browser has not managed to push yet?"
  *
  * Phase 2 made a previously-synced page editable with no connection; the edit
- * lands in that page's `page.<pageId>` y-indexeddb database and is pushed the
- * next time *that page* is opened. Phase 3 removes the "next time that page is
+ * lands in that page's IndexedDB draft database and is pushed the next time
+ * *that page* is opened. Phase 3 removes the "next time that page is
  * opened" clause, and this store is the list it works from.
  *
- * A record is written by the phase-2 hook when the user edits a page whose
- * provider is not connected (`dirty-tracking.ts`), and removed when a genuine
- * remote sync for that page drains its unsynced-changes counter — either
- * because the user opened it (the hook again) or because the resync manager
- * pushed it in the background (`resync-manager.ts`).
+ * Nothing in the editor writes or drains records any more (upstream's
+ * `PageDraftCache` journals offline edits); the resync manager
+ * (`resync-manager.ts`) still processes existing ones.
  *
  * ## Two things this store deliberately does
  *
@@ -47,8 +45,8 @@ export type BlockedReason =
    * acknowledged our updates: a read-only connection answering every update
    * with `SyncStatus(false)`. In this fork that is overwhelmingly the page
    * lock; it is also space-READER access, a page-level restriction, or a
-   * trashed page. See `unsynced-changes.ts` for why only elapsed time can
-   * detect it.
+   * trashed page. Hocuspocus has no event for `SyncStatus(false)`, so only
+   * elapsed time can detect it.
    */
   | "not-accepted"
   /**

@@ -1,0 +1,51 @@
+diff --git a/dist/hocuspocus-provider.cjs b/dist/hocuspocus-provider.cjs
+index 70a74c61531f584d47ae6d6bcb199d24efa04794..61c3f06dd34e9fbda04bc2a98d58637a8e14615f 100644
+--- a/dist/hocuspocus-provider.cjs
++++ b/dist/hocuspocus-provider.cjs
+@@ -236,7 +236,9 @@ var HocuspocusProviderWebsocket = class HocuspocusProviderWebsocket extends Even
+ 	detach(provider) {
+ 		const key = provider.effectiveName;
+ 		if (this.configuration.providerMap.has(key)) {
+-			provider.send(CloseMessage, { documentName: key });
++			// A Close queued on a closed socket would be flushed after the next
++			// provider for this name has authenticated, and close it instead.
++			if (this.webSocket?.readyState === _hocuspocus_common.WsReadyStates.Open) provider.send(CloseMessage, { documentName: key });
+ 			this.configuration.providerMap.delete(key);
+ 		}
+ 	}
+diff --git a/dist/hocuspocus-provider.esm.js b/dist/hocuspocus-provider.esm.js
+index 2a606df9adf1f47c788eb8eba0f59c8c8508ee74..216ddf3c1e5ec5b4af33983a13e7ca9bf9a4c396 100644
+--- a/dist/hocuspocus-provider.esm.js
++++ b/dist/hocuspocus-provider.esm.js
+@@ -206,7 +206,9 @@ var HocuspocusProviderWebsocket = class HocuspocusProviderWebsocket extends Even
+ 	detach(provider) {
+ 		const key = provider.effectiveName;
+ 		if (this.configuration.providerMap.has(key)) {
+-			provider.send(CloseMessage, { documentName: key });
++			// A Close queued on a closed socket would be flushed after the next
++			// provider for this name has authenticated, and close it instead.
++			if (this.webSocket?.readyState === WsReadyStates.Open) provider.send(CloseMessage, { documentName: key });
+ 			this.configuration.providerMap.delete(key);
+ 		}
+ 	}
+diff --git a/src/HocuspocusProviderWebsocket.ts b/src/HocuspocusProviderWebsocket.ts
+index 522a3754c37d0ceff72a7ad7f43832ba0d73fef2..9e06024634791b984a6238ac83d9a08c3227d07f 100644
+--- a/src/HocuspocusProviderWebsocket.ts
++++ b/src/HocuspocusProviderWebsocket.ts
+@@ -249,9 +249,13 @@ export class HocuspocusProviderWebsocket extends EventEmitter {
+ 	detach(provider: HocuspocusProvider) {
+ 		const key = provider.effectiveName;
+ 		if (this.configuration.providerMap.has(key)) {
+-			provider.send(CloseMessage, {
+-				documentName: key,
+-			});
++			// A Close queued on a closed socket would be flushed after the next
++			// provider for this name has authenticated, and close it instead.
++			if (this.webSocket?.readyState === WsReadyStates.Open) {
++				provider.send(CloseMessage, {
++					documentName: key,
++				});
++			}
+ 			this.configuration.providerMap.delete(key);
+ 		}
+ 	}

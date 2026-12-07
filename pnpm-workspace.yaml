@@ -2,6 +2,7 @@ packages:
   - 'apps/*'
   - 'packages/*'
 patchedDependencies:
+  '@hocuspocus/provider@4.9.0': patches/@hocuspocus__provider@4.9.0.patch
   '@joplin/turndown-plugin-gfm@1.0.68': patches/@joplin__turndown-plugin-gfm@1.0.68.patch
   '@mantine/schedule@9.8.0': patches/@mantine__schedule@9.8.0.patch
   '@tiptap/core@3.35.0': patches/@tiptap__core@3.35.0.patch

@@ -35,19 +35,21 @@
  *
  * ## What this does not cover, stated plainly
  *
- * `page-editor.tsx` binds `IndexeddbPersistence` for every page it opens,
- * online or off — that is ordinary collaboration code the fork does not touch.
- * So a foreign document that is still on disk when a page is opened would still
- * merge. The answer is that such a document should not exist: preservation is
- * *refused outright* when the owner cannot be established
- * (`session-expiry.ts`), and reconciliation erases on mismatch before any page
- * route can render. The refusals here are defence in depth for the window in
- * between and for the "pushed under the wrong identity" half, not the primary
- * control.
+ * The editor opens upstream's per-user draft database,
+ * `page.<pageId>.user.<userId>`, for whichever user `useCurrentUser()` reports
+ * — possibly a restored, persisted one. Those databases are kept here (see
+ * {@link RECONCILE_ERASE}); what keeps another account's journal out of a
+ * session is the collab token's `sub` check online (`auth-query.tsx`) and, for
+ * the tokenless offline mount, the gate requiring {@link useOfflineDataOwnerId}
+ * to equal the editor's user. The refusals here are defence in depth, not the
+ * primary control.
  */
 
 import { useSyncExternalStore } from "react";
-import { clearOfflineData } from "./clear-offline-data";
+import {
+  clearOfflineData,
+  type ClearOfflineDataDeps,
+} from "./clear-offline-data";
 import {
   readDirtyPages,
   readOfflineDataOwner,
@@ -66,6 +68,13 @@ let status: OwnershipStatus = "unknown";
 /** Who reconciliation last settled for; the readers compare against this. */
 let settledUserId: string | null = null;
 const listeners = new Set<() => void>();
+const ownerIdListeners = new Set<() => void>();
+
+function setSettledUserId(next: string | null): void {
+  if (next === settledUserId) return;
+  settledUserId = next;
+  for (const listener of ownerIdListeners) listener();
+}
 
 /**
  * The identity the current verdict was reached for.
@@ -112,11 +121,21 @@ export function subscribeOwnership(listener: () => void): () => void {
   return subscribe(listener);
 }
 
-export function useOfflineDataIsOurs(): boolean {
+function subscribeOwnerId(listener: () => void): () => void {
+  listeners.add(listener);
+  ownerIdListeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    ownerIdListeners.delete(listener);
+  };
+}
+
+/** The user the offline data was settled for, or null while it is not "ours". */
+export function useOfflineDataOwnerId(): string | null {
   return useSyncExternalStore(
-    subscribe,
-    () => status === "ours",
-    () => false,
+    subscribeOwnerId,
+    () => (status === "ours" ? settledUserId : null),
+    () => null,
   );
 }
 
@@ -134,8 +153,15 @@ export interface ReconcileDeps {
    * them as a Download in the blocked list.
    */
   readUploadOutbox?: () => Promise<UploadOutboxRead>;
-  clearOfflineData?: () => Promise<void>;
+  clearOfflineData?: (deps?: ClearOfflineDataDeps) => Promise<void>;
 }
+
+/**
+ * Upstream's per-user draft databases are named for their user, so an erase
+ * here must not delete another account's unacknowledged edits. Keeping them
+ * relies on the controls named in the header, not on the name alone.
+ */
+const RECONCILE_ERASE: ClearOfflineDataDeps = { keepUserDraftDatabases: true };
 
 export type ReconcileOutcome =
   /** No user known yet: nothing decided, nothing erased, readers stay refusing. */
@@ -168,7 +194,7 @@ export async function reconcileOfflineDataOwnership(
     clearOfflineData: clear = clearOfflineData,
   } = deps;
 
-  settledUserId = currentUserId ?? null;
+  setSettledUserId(currentUserId ?? null);
 
   if (!currentUserId) {
     // No identity yet, so no claim can be proved *or* disproved. Erasing here
@@ -213,7 +239,7 @@ export async function reconcileOfflineDataOwnership(
       return "clean";
     }
     setStatus("unknown");
-    await clear();
+    await clear(RECONCILE_ERASE);
     setStatus("ours");
     return "erased";
   }
@@ -226,7 +252,7 @@ export async function reconcileOfflineDataOwnership(
   // Somebody else's, or a stamp that cannot be read. Erase first, then open
   // the readers — never the other way round.
   setStatus("unknown");
-  await clear();
+  await clear(RECONCILE_ERASE);
   setStatus("ours");
   return "erased";
 }

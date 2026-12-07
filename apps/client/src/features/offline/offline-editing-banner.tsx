@@ -56,8 +56,8 @@ export function OfflineEditingBanner({ pageId }: OfflineEditingBannerProps) {
   }
 
   // The connection is up and the handshake completed, yet the server has not
-  // acknowledged our updates. See `unsynced-changes.ts`: read-only connections
-  // are answered with `SyncStatus(false)` and the writes are discarded.
+  // acknowledged our updates: read-only connections are answered with
+  // `SyncStatus(false)` and the writes are discarded.
   if (unsyncedChangesWarning) {
     return (
       <Alert

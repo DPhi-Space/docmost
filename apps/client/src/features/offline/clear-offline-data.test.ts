@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
+import { IDBFactory as FakeIDBFactory } from "fake-indexeddb";
+import { PageDraftCache } from "@/features/editor/hooks/page-draft-cache";
 import {
   clearOfflineData,
+  isUserDraftDatabase,
   pageDatabaseNames,
   pageDatabaseNamesFromQueryCache,
   runtimeCachesToDelete,
@@ -36,10 +39,71 @@ describe("pageDatabaseNames", () => {
   });
 });
 
+describe("isUserDraftDatabase", () => {
+  it("matches only upstream's page.<pageId>.user.<userId> names", () => {
+    expect(isUserDraftDatabase("page.p1.user.u1")).toBe(true);
+    expect(
+      isUserDraftDatabase(
+        "page.0193f0e5-aaaa-7bbb-8ccc-0123456789ab.user.0193f0e5-dddd-7eee-8fff-0123456789ab",
+      ),
+    ).toBe(true);
+
+    expect(isUserDraftDatabase("page.p1")).toBe(false);
+    expect(isUserDraftDatabase("page.user.u1")).toBe(false);
+    expect(isUserDraftDatabase("page.p1.user.")).toBe(false);
+    expect(isUserDraftDatabase("page.p1.user.u1.extra")).toBe(false);
+    expect(isUserDraftDatabase("xpage.p1.user.u1")).toBe(false);
+  });
+
+  it("matches the database upstream's PageDraftCache actually opens", async () => {
+    // Pinned against the real class, so a rename upstream fails here instead
+    // of silently letting a 401 delete unacknowledged drafts again.
+    const factory = new FakeIDBFactory();
+    vi.stubGlobal("indexedDB", factory);
+    try {
+      const cache = new PageDraftCache(
+        "0193f0e5-aaaa-7bbb-8ccc-0123456789ab",
+        "0193f0e5-dddd-7eee-8fff-0123456789ab",
+        () => {},
+      );
+      await cache.restore();
+      cache.close();
+
+      const names = (await factory.databases()).map((info) => info.name);
+      expect(names).toEqual([
+        "page.0193f0e5-aaaa-7bbb-8ccc-0123456789ab.user.0193f0e5-dddd-7eee-8fff-0123456789ab",
+      ]);
+      expect(isUserDraftDatabase(names[0]!)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("pageDatabaseNamesFromQueryCache", () => {
-  const client = (keys: readonly unknown[][]) => ({
+  const client = (keys: readonly unknown[][], currentUserId?: string) => ({
     clear: vi.fn(),
-    getQueryCache: () => ({ getAll: () => keys.map((queryKey) => ({ queryKey })) }),
+    getQueryCache: () => ({
+      getAll: () => [
+        ...keys.map((queryKey) => ({ queryKey })),
+        ...(currentUserId
+          ? [
+              {
+                queryKey: ["currentUser"],
+                state: { data: { user: { id: currentUserId } } },
+              },
+            ]
+          : []),
+      ],
+    }),
+  });
+
+  it("adds the cached current user's draft database for each page", () => {
+    expect(
+      pageDatabaseNamesFromQueryCache(
+        client([["pages", "uuid-1"], ["comments", "uuid-2"]], "user-1"),
+      ),
+    ).toEqual(["page.uuid-1", "page.uuid-1.user.user-1"]);
   });
 
   it("derives one name per page id, deduplicated", () => {
@@ -211,6 +275,26 @@ describe("clearOfflineData", () => {
     expect(deleted.sort()).toEqual(["page.slug-1", "page.uuid-1"]);
   });
 
+  it("deletes the current user's draft databases by fallback on logout", async () => {
+    const { factory, deleted } = fakeIndexedDB({ databases: null });
+    const queryClient = {
+      clear: vi.fn(),
+      getQueryCache: () => ({
+        getAll: () => [
+          { queryKey: ["pages", "uuid-1"] },
+          {
+            queryKey: ["currentUser"],
+            state: { data: { user: { id: "user-1" } } },
+          },
+        ],
+      }),
+    };
+
+    await run({ indexedDB: factory, caches: null, queryClient });
+
+    expect(deleted.sort()).toEqual(["page.uuid-1", "page.uuid-1.user.user-1"]);
+  });
+
   it("deletes nothing by fallback when there is no query client to derive from", async () => {
     const { factory, deleted } = fakeIndexedDB({ databases: null });
 
@@ -299,6 +383,56 @@ describe("clearOfflineData", () => {
     expect(deleted).toEqual(["page.a", "page.b"]);
     expect(clearPageSyncMarkers).toHaveBeenCalledOnce();
     expect(clearDirtyPages).toHaveBeenCalledOnce();
+  });
+
+  it("deletes upstream's per-user draft databases on explicit logout", async () => {
+    const { factory, deleted } = fakeIndexedDB({
+      databases: ["page.a", "page.a.user.u1"],
+    });
+
+    await run({ indexedDB: factory, caches: null });
+
+    expect(deleted).toEqual(["page.a", "page.a.user.u1"]);
+  });
+
+  it("keeps per-user draft databases when asked, and nothing else extra", async () => {
+    // Session expiry and sign-in reconcile: upstream keeps these unacknowledged
+    // drafts across a 401. Legacy `page.<id>` databases keep their own rules.
+    const { factory, deleted } = fakeIndexedDB({
+      databases: [
+        "page.a",
+        "page.a.user.u1",
+        "page.b.user.u2",
+        "page.keep",
+        "page.drop",
+      ],
+    });
+
+    await run({
+      indexedDB: factory,
+      caches: null,
+      preservePageIds: ["keep"],
+      preserveDirtyPages: true,
+      keepUserDraftDatabases: true,
+    });
+
+    expect(deleted).toEqual(["page.a", "page.drop"]);
+  });
+
+  it("does not treat kept per-user drafts as preserved offline data", async () => {
+    // They are scoped by upstream's naming, not by the fork's owner stamp, so
+    // on their own they must not keep the owner hint or the dirty registry.
+    const { factory } = fakeIndexedDB({ databases: ["page.a.user.u1"] });
+
+    await run({
+      indexedDB: factory,
+      caches: null,
+      keepUserDraftDatabases: true,
+    });
+
+    expect(forgetOwnerHint).toHaveBeenCalledOnce();
+    expect(clearDirtyPages).toHaveBeenCalledOnce();
+    expect(clearPageSyncMarkers).toHaveBeenCalledOnce();
   });
 
   it("still erases the runtime caches and the query cache while preserving", async () => {

@@ -60,6 +60,34 @@ const uploadRecord = (attachmentId: string): UploadOutboxRecord => ({
   status: "pending",
 });
 
+/** Records which databases a real `clearOfflineData` deletes. */
+function databasesDeletedBy(names: string[]) {
+  const deleted: string[] = [];
+  const indexedDB = {
+    databases: async () => names.map((name) => ({ name, version: 1 })),
+    deleteDatabase(name: string) {
+      deleted.push(name);
+      const request: Record<string, unknown> = { onsuccess: null };
+      queueMicrotask(() => (request.onsuccess as (() => void) | null)?.());
+      return request;
+    },
+  } as unknown as IDBFactory;
+  const clear = (deps?: ClearOfflineDataDeps) =>
+    clearOfflineData({
+      ...deps,
+      indexedDB,
+      caches: null,
+      deletePersistedQueryCache: async () => {},
+      stopPersistingQueryCache: () => {},
+      clearPageSyncMarkers: async () => {},
+      clearPageSyncMarkersExcept: async () => {},
+      clearDirtyPages: async () => {},
+      clearUploadOutbox: async () => {},
+      forgetOwnerHint: () => {},
+    });
+  return { deleted, clear };
+}
+
 describe("clearOfflineDataOnSessionExpiry", () => {
   let cleared: Array<ClearOfflineDataDeps | undefined>;
   let stamped: string[];
@@ -98,7 +126,7 @@ describe("clearOfflineDataOnSessionExpiry", () => {
 
     await run(storage, { readable: true, records: [] });
 
-    expect(cleared).toEqual([undefined]);
+    expect(cleared).toEqual([{ keepUserDraftDatabases: true }]);
     expect(stamped).toEqual([]);
     expect(storage.map.get(PENDING_RECOVERY_KEY)).toBeUndefined();
   });
@@ -119,6 +147,7 @@ describe("clearOfflineDataOnSessionExpiry", () => {
         preserveAllPages: false,
         preserveDirtyPages: true,
         preserveUploadOutbox: false,
+        keepUserDraftDatabases: true,
       },
     ]);
   });
@@ -149,6 +178,7 @@ describe("clearOfflineDataOnSessionExpiry", () => {
         // its proof of ownership — the state reconcile then erases.
         preserveDirtyPages: true,
         preserveUploadOutbox: true,
+        keepUserDraftDatabases: true,
       },
     ]);
     expect(stamped).toEqual(["user-1"]);
@@ -207,6 +237,50 @@ describe("clearOfflineDataOnSessionExpiry", () => {
     });
   });
 
+  it("keeps upstream's per-user draft databases when nothing is pending", async () => {
+    // Plain upstream keeps these across a 401; the erase-everything branch
+    // must not be stricter than upstream about unacknowledged drafts.
+    const { deleted, clear: realClear } = databasesDeletedBy([
+      "page.p1",
+      "page.p1.user.user-1",
+    ]);
+
+    await run(memoryStorage(OWNED), { readable: true, records: [] }, {
+      clearOfflineData: realClear,
+    });
+
+    expect(deleted).toEqual(["page.p1"]);
+  });
+
+  it("keeps per-user drafts with no owner hint, and legacy rules still apply", async () => {
+    const { deleted, clear: realClear } = databasesDeletedBy([
+      "page.p1",
+      "page.p2",
+      "page.p2.user.user-1",
+    ]);
+
+    await run(memoryStorage(), { readable: true, records: [record("p1")] }, {
+      clearOfflineData: realClear,
+    });
+
+    // No provable owner: the dirty legacy document goes too, as before.
+    expect(deleted).toEqual(["page.p1", "page.p2"]);
+  });
+
+  it("keeps per-user drafts beside a preserved legacy document", async () => {
+    const { deleted, clear: realClear } = databasesDeletedBy([
+      "page.p1",
+      "page.p2",
+      "page.p2.user.user-1",
+    ]);
+
+    await run(memoryStorage(OWNED), { readable: true, records: [record("p1")] }, {
+      clearOfflineData: realClear,
+    });
+
+    expect(deleted).toEqual(["page.p2"]);
+  });
+
   it("treats an unreadable outbox as pending work, never as empty", async () => {
     const storage = memoryStorage(OWNED);
 
@@ -233,7 +307,7 @@ describe("clearOfflineDataOnSessionExpiry", () => {
       },
     );
 
-    expect(cleared).toEqual([undefined]);
+    expect(cleared).toEqual([{ keepUserDraftDatabases: true }]);
     expect(stamped).toEqual([]);
   });
 
@@ -245,7 +319,7 @@ describe("clearOfflineDataOnSessionExpiry", () => {
 
     await run(storage, { readable: true, records: [record("p1", "Notes")] });
 
-    expect(cleared).toEqual([undefined]);
+    expect(cleared).toEqual([{ keepUserDraftDatabases: true }]);
     expect(stamped).toEqual([]);
     expect(readPendingRecovery(storage)).toBeNull();
   });
@@ -261,7 +335,7 @@ describe("clearOfflineDataOnSessionExpiry", () => {
       { setOfflineDataOwner: async () => false },
     );
 
-    expect(cleared).toEqual([undefined]);
+    expect(cleared).toEqual([{ keepUserDraftDatabases: true }]);
     expect(readPendingRecovery(storage)).toBeNull();
   });
 
@@ -302,6 +376,7 @@ describe("clearOfflineDataOnSessionExpiry", () => {
         preserveAllPages: true,
         preserveDirtyPages: true,
         preserveUploadOutbox: false,
+        keepUserDraftDatabases: true,
       },
     ]);
     expect(stamped).toEqual(["user-1"]);

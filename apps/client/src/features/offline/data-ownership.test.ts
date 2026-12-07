@@ -7,12 +7,19 @@
  * on the next user's screen, and pushed to the server under their identity.
  */
 
+import { act, renderHook } from "@testing-library/react";
+import { IDBFactory as FakeIDBFactory } from "fake-indexeddb";
 import { beforeEach, describe, expect, it } from "vitest";
+import {
+  clearOfflineData,
+  type ClearOfflineDataDeps,
+} from "./clear-offline-data";
 import {
   getOwnershipStatus,
   offlineDataIsOurs,
   reconcileOfflineDataOwnership,
   resetOwnershipForTests,
+  useOfflineDataOwnerId,
 } from "./data-ownership";
 import type {
   DirtyPageRecord,
@@ -38,6 +45,36 @@ function harness(
       },
     },
   };
+}
+
+/** The real `clearOfflineData` over `indexedDB`, every other store stubbed. */
+function realClear(indexedDB: IDBFactory) {
+  return (deps?: ClearOfflineDataDeps) =>
+    clearOfflineData({
+      ...deps,
+      indexedDB,
+      caches: null,
+      deletePersistedQueryCache: async () => {},
+      stopPersistingQueryCache: () => {},
+      clearPageSyncMarkers: async () => {},
+      clearPageSyncMarkersExcept: async () => {},
+      clearDirtyPages: async () => {},
+      clearUploadOutbox: async () => {},
+      forgetOwnerHint: () => {},
+    });
+}
+
+async function createDatabases(factory: IDBFactory, names: string[]) {
+  for (const name of names) {
+    await new Promise<void>((resolve, reject) => {
+      const request = factory.open(name);
+      request.onsuccess = () => {
+        request.result.close();
+        resolve();
+      };
+      request.onerror = () => reject(request.error);
+    });
+  }
 }
 
 const record = (pageId: string): DirtyPageRecord => ({
@@ -102,6 +139,54 @@ describe("reconcileOfflineDataOwnership", () => {
     );
 
     expect(h.cleared).toEqual(["cleared"]);
+  });
+
+  it("keeps upstream's per-user draft databases when it erases", async () => {
+    // They are scoped to their user by upstream's naming, so a mismatch is no
+    // reason to destroy another account's unacknowledged edits.
+    const deleted: string[] = [];
+    const indexedDB = {
+      databases: async () =>
+        ["page.p1", "page.p1.user.alice", "page.p2.user.bob"].map((name) => ({
+          name,
+          version: 1,
+        })),
+      deleteDatabase(name: string) {
+        deleted.push(name);
+        const request: Record<string, unknown> = { onsuccess: null };
+        queueMicrotask(() => (request.onsuccess as (() => void) | null)?.());
+        return request;
+      },
+    } as unknown as IDBFactory;
+    const h = harness({ status: "known", ownerUserId: "alice" });
+
+    await expect(
+      reconcileOfflineDataOwnership("bob", {
+        ...h.deps,
+        clearOfflineData: realClear(indexedDB),
+      }),
+    ).resolves.toBe("erased");
+
+    expect(deleted).toEqual(["page.p1"]);
+  });
+
+  it("keeps per-user draft databases when it erases an unstamped disk holding work", async () => {
+    const factory = new FakeIDBFactory();
+    await createDatabases(factory, ["page.p1", "page.p1.user.alice"]);
+    const h = harness(
+      { status: "none" },
+      { readable: true, records: [record("p1")] },
+    );
+
+    await expect(
+      reconcileOfflineDataOwnership("bob", {
+        ...h.deps,
+        clearOfflineData: realClear(factory),
+      }),
+    ).resolves.toBe("erased");
+
+    const names = (await factory.databases()).map((info) => info.name);
+    expect(names).toEqual(["page.p1.user.alice"]);
   });
 
   it("erases when the stamp is absent and the records cannot be read", async () => {
@@ -258,5 +343,25 @@ describe("reconcileOfflineDataOwnership", () => {
     await reconcileOfflineDataOwnership(undefined, h.deps);
 
     expect(offlineDataIsOurs()).toBe(false);
+  });
+});
+
+describe("useOfflineDataOwnerId", () => {
+  beforeEach(resetOwnershipForTests);
+
+  it("publishes the settled user only once the data is ours", async () => {
+    const { result } = renderHook(() => useOfflineDataOwnerId());
+    expect(result.current).toBeNull();
+
+    await act(() =>
+      reconcileOfflineDataOwnership(
+        "alice",
+        harness({ status: "known", ownerUserId: "alice" }).deps,
+      ),
+    );
+    expect(result.current).toBe("alice");
+
+    await act(() => reconcileOfflineDataOwnership(null));
+    expect(result.current).toBeNull();
   });
 });
