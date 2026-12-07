@@ -40,7 +40,12 @@ import {
 import { AuditEvent, AuditResource } from '../../common/events/audit-events';
 import { getPageTitle } from '../../common/helpers';
 
-type Principal = { user: User; workspace: Workspace };
+// apiKeyScopes is set only for API-key callers; a session has no key to limit it.
+type Principal = {
+  user: User;
+  workspace: Workspace;
+  apiKeyScopes?: string[];
+};
 type PageInput = { limit?: number; cursor?: string };
 
 type CreatePageInput = {
@@ -71,17 +76,18 @@ type DeletePageInput = {
  *
  * The public tool methods below are the module's authorization boundary: every
  * method that touches a space resolves the target's spaceId and runs the
- * SpaceAbilityFactory read check BEFORE calling the backing service. Calling the
- * backing services directly without this check would bypass space membership and
- * leak private spaces, so the guard lives here (and is unit-tested here) rather
- * than in the thin `buildServer` wiring.
+ * SpaceAbilityFactory read check (for a single page, PageAccessService
+ * .validateCanView, which adds page-level restrictions) BEFORE calling the
+ * backing service. Calling the backing services directly without this check
+ * would bypass space membership and leak private spaces, so the guard lives
+ * here (and is unit-tested here) rather than in the thin `buildServer` wiring.
  *
  * Write tools (issue #15) follow the same rule and add two more of their own:
- * they re-check the workspace's `settings.ai.mcpWrite` opt-in on every call —
- * not only when registering the tool — and they delegate the page permission
- * check to PageAccessService.validateCanEdit, which is the single place that
- * folds together space membership, page-level restrictions and the fork's page
- * lock.
+ * they re-check the workspace's `settings.ai.mcpWrite` opt-in and the API
+ * key's write scope on every call — not only when registering the tool — and
+ * they delegate the page permission check to PageAccessService.validateCanEdit,
+ * which is the single place that folds together space membership, page-level
+ * restrictions and the fork's page lock.
  */
 @Injectable()
 export class McpService {
@@ -137,7 +143,8 @@ export class McpService {
   /**
    * Resolve a page and confirm it belongs to the principal's workspace before any
    * space check. `PageRepo.findById` does not scope by workspace, so this closes
-   * cross-workspace reads (and treats a missing page identically).
+   * cross-workspace reads (and treats a missing page identically). Trashed pages
+   * are reported missing too: MCP never reads or writes the trash.
    */
   private async requirePageInWorkspace(
     pageId: string,
@@ -145,10 +152,19 @@ export class McpService {
     opts?: Parameters<PageRepo['findById']>[1],
   ) {
     const page = await this.pageRepo.findById(pageId, opts);
-    if (!page || page.workspaceId !== workspaceId) {
+    if (!page || page.workspaceId !== workspaceId || page.deletedAt) {
       throw new NotFoundException('Page not found');
     }
     return page;
+  }
+
+  /** Space membership plus page-level restrictions, as the REST page routes. */
+  private async requirePageView(page: Page, user: User) {
+    try {
+      await this.pageAccessService.validateCanView(page, user);
+    } catch {
+      throw new ForbiddenException('You do not have access to this page');
+    }
   }
 
   // ---- write-side guards ---------------------------------------------------
@@ -158,17 +174,28 @@ export class McpService {
     return (workspace.settings as any)?.ai?.mcpWrite === true;
   }
 
+  private canWrite(workspace: Workspace, apiKeyScopes?: string[]): boolean {
+    return (
+      this.isWriteEnabled(workspace) &&
+      (!apiKeyScopes || apiKeyScopes.includes('write'))
+    );
+  }
+
   /**
    * Second layer of the write gate. `buildServer` already declines to register
-   * the write tools when the switch is off, but every write method re-checks so
-   * the guarantee holds however the server was built — and so the switch is a
-   * true kill switch for connections that are already open.
+   * the write tools when the switch is off or the API key lacks the write scope,
+   * but every write method re-checks so the guarantee holds however the server
+   * was built — and so the switch is a true kill switch for connections that
+   * are already open.
    */
-  private requireWriteEnabled(workspace: Workspace) {
+  private requireWriteEnabled(workspace: Workspace, apiKeyScopes?: string[]) {
     if (!this.isWriteEnabled(workspace)) {
       throw new ForbiddenException(
         'MCP write access is not enabled for this workspace',
       );
+    }
+    if (!this.canWrite(workspace, apiKeyScopes)) {
+      throw new ForbiddenException('This API key is read-only');
     }
   }
 
@@ -293,7 +320,7 @@ export class McpService {
       includeCreator: true,
       includeSpace: true,
     });
-    await this.requireSpaceRead(user, page.spaceId);
+    await this.requirePageView(page, user);
     return page;
   }
 
@@ -339,7 +366,7 @@ export class McpService {
     input?: PageInput,
   ) {
     const page = await this.requirePageInWorkspace(pageId, workspace.id);
-    await this.requireSpaceRead(user, page.spaceId);
+    await this.requirePageView(page, user);
     return this.commentService.findByPageId(page.id, this.toPagination(input));
   }
 
@@ -356,8 +383,13 @@ export class McpService {
 
   // ---- write tool implementations -----------------------------------------
 
-  async createPage(user: User, workspace: Workspace, input: CreatePageInput) {
-    this.requireWriteEnabled(workspace);
+  async createPage(
+    user: User,
+    workspace: Workspace,
+    input: CreatePageInput,
+    apiKeyScopes?: string[],
+  ) {
+    this.requireWriteEnabled(workspace, apiKeyScopes);
 
     if (input.parentPageId) {
       // Under a parent page: the caller must be able to edit the parent — the
@@ -406,8 +438,13 @@ export class McpService {
     return this.pageSummary(page);
   }
 
-  async updatePage(user: User, workspace: Workspace, input: UpdatePageInput) {
-    this.requireWriteEnabled(workspace);
+  async updatePage(
+    user: User,
+    workspace: Workspace,
+    input: UpdatePageInput,
+    apiKeyScopes?: string[],
+  ) {
+    this.requireWriteEnabled(workspace, apiKeyScopes);
 
     if (input.content) {
       this.requireCollabContentWrites();
@@ -441,8 +478,13 @@ export class McpService {
     return this.pageSummary(updated);
   }
 
-  async deletePage(user: User, workspace: Workspace, input: DeletePageInput) {
-    this.requireWriteEnabled(workspace);
+  async deletePage(
+    user: User,
+    workspace: Workspace,
+    input: DeletePageInput,
+    apiKeyScopes?: string[],
+  ) {
+    this.requireWriteEnabled(workspace, apiKeyScopes);
 
     const page = await this.requirePageInWorkspace(input.pageId, workspace.id);
     await this.requirePageEdit(page, user);
@@ -494,7 +536,7 @@ export class McpService {
    * `{ user, workspace }` closure never leaks across requests.
    */
   buildServer(principal: Principal): McpServer {
-    const { user, workspace } = principal;
+    const { user, workspace, apiKeyScopes } = principal;
     const server = new McpServer({
       name: 'docmost',
       version: '1.0.0',
@@ -583,7 +625,7 @@ export class McpService {
       {
         title: 'Get page',
         description:
-          'Get a page (including its content) by page id or slug id, if the user can read its space.',
+          'Get a page (including its content) by page id or slug id, if the user can view it.',
         inputSchema: {
           pageId: z.string().describe('The page id or slug id.'),
         },
@@ -648,10 +690,10 @@ export class McpService {
       (args) => run(() => this.listWorkspaceMembers(user, workspace, args)),
     );
 
-    // Write tools are registered only when the workspace has opted in, so an
-    // assistant in a read-only workspace never proposes an edit it cannot make.
-    // The methods themselves re-check the switch (see requireWriteEnabled).
-    if (this.isWriteEnabled(workspace)) {
+    // Write tools are registered only when the workspace has opted in and the
+    // API key may write, so an assistant never proposes an edit it cannot make.
+    // The methods themselves re-check both (see requireWriteEnabled).
+    if (this.canWrite(workspace, apiKeyScopes)) {
       const contentFormat = z
         .enum(['markdown', 'html', 'json'])
         .optional()
@@ -691,7 +733,8 @@ export class McpService {
             openWorldHint: false,
           },
         },
-        (args) => run(() => this.createPage(user, workspace, args)),
+        (args) =>
+          run(() => this.createPage(user, workspace, args, apiKeyScopes)),
       );
 
       server.registerTool(
@@ -731,7 +774,8 @@ export class McpService {
             openWorldHint: false,
           },
         },
-        (args) => run(() => this.updatePage(user, workspace, args)),
+        (args) =>
+          run(() => this.updatePage(user, workspace, args, apiKeyScopes)),
       );
 
       server.registerTool(
@@ -756,7 +800,8 @@ export class McpService {
             openWorldHint: false,
           },
         },
-        (args) => run(() => this.deletePage(user, workspace, args)),
+        (args) =>
+          run(() => this.deletePage(user, workspace, args, apiKeyScopes)),
       );
     }
 

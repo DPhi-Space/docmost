@@ -1,5 +1,8 @@
 import {
+  ArrayNotEmpty,
+  IsArray,
   IsDateString,
+  IsIn,
   IsNotEmpty,
   IsOptional,
   IsString,
@@ -8,6 +11,9 @@ import {
   MinLength,
 } from 'class-validator';
 
+export const API_KEY_SCOPES = ['read', 'write'] as const;
+export type ApiKeyScopeName = (typeof API_KEY_SCOPES)[number];
+
 export class CreateApiKeyDto {
   @IsString()
   @IsNotEmpty()
@@ -15,9 +21,14 @@ export class CreateApiKeyDto {
   @MaxLength(100)
   name: string;
 
-  @IsOptional()
   @IsDateString()
-  expiresAt?: string;
+  expiresAt: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayNotEmpty()
+  @IsIn(API_KEY_SCOPES, { each: true })
+  scopes?: ApiKeyScopeName[];
 }
 
 export class UpdateApiKeyDto {

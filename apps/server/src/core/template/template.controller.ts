@@ -9,6 +9,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { ApiKeyScope } from '../../common/decorators/api-key-scope.decorator';
 import { AuthUser } from '../../common/decorators/auth-user.decorator';
 import { AuthWorkspace } from '../../common/decorators/auth-workspace.decorator';
 import { Template, User, Workspace } from '@docmost/db/types/entity.types';
@@ -42,6 +43,7 @@ export class TemplateController {
     private readonly workspaceAbility: WorkspaceAbilityFactory,
   ) {}
 
+  @ApiKeyScope('read')
   @HttpCode(HttpStatus.OK)
   @Post('/')
   async list(
@@ -52,6 +54,7 @@ export class TemplateController {
     return this.templateService.list(user.id, workspace.id, dto);
   }
 
+  @ApiKeyScope('read')
   @HttpCode(HttpStatus.OK)
   @Post('info')
   async info(

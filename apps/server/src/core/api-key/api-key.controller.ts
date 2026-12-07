@@ -9,6 +9,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { RequireSessionAuth } from '../../common/decorators/require-session-auth.decorator';
 import { AuthUser } from '../../common/decorators/auth-user.decorator';
 import { AuthWorkspace } from '../../common/decorators/auth-workspace.decorator';
 import { User, Workspace } from '@docmost/db/types/entity.types';
@@ -56,6 +57,7 @@ export class ApiKeyController {
     });
   }
 
+  @RequireSessionAuth()
   @HttpCode(HttpStatus.OK)
   @Post('create')
   async create(
@@ -75,6 +77,7 @@ export class ApiKeyController {
     return this.apiKeyService.create({ user, workspaceId: workspace.id, dto });
   }
 
+  @RequireSessionAuth()
   @HttpCode(HttpStatus.OK)
   @Post('update')
   async update(
@@ -86,6 +89,7 @@ export class ApiKeyController {
     return this.apiKeyService.updateApiKey(dto.apiKeyId, workspace.id, dto.name);
   }
 
+  @RequireSessionAuth()
   @HttpCode(HttpStatus.OK)
   @Post('revoke')
   async revoke(

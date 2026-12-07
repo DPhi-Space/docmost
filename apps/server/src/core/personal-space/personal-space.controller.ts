@@ -10,6 +10,7 @@ import { PersonalSpaceService } from './personal-space.service';
 import { AuthUser } from '../../common/decorators/auth-user.decorator';
 import { AuthWorkspace } from '../../common/decorators/auth-workspace.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { ApiKeyScope } from '../../common/decorators/api-key-scope.decorator';
 import { User, Workspace } from '@docmost/db/types/entity.types';
 import { CreatePersonalSpaceDto } from './dto/create-personal-space.dto';
 
@@ -24,6 +25,7 @@ export class PersonalSpaceController {
    * created, it does not hide the one a user already owns (which is also the
    * behaviour the client's top menu expects).
    */
+  @ApiKeyScope('read')
   @HttpCode(HttpStatus.OK)
   @Post('info')
   async info(@AuthUser() user: User, @AuthWorkspace() workspace: Workspace) {
