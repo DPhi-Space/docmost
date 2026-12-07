@@ -35,6 +35,8 @@ import { Feature } from '../../common/features';
 //   - DOCX_EXPORT: native POST /docx-export (integrations/export).
 //   - ACCESS_OVERVIEW: native admin-only access overview endpoints
 //     (core/access-overview) over upstream's existing repo queries.
+//   - ANNOUNCEMENTS: native announcements backend (core/announcement) over the
+//     announcements table upstream already migrates.
 const FORK_ENABLED_FEATURES: string[] = [
   Feature.API_KEYS,
   Feature.SECURITY_SETTINGS,
@@ -47,6 +49,7 @@ const FORK_ENABLED_FEATURES: string[] = [
   Feature.EXPORT_CONTROLS,
   Feature.DOCX_EXPORT,
   Feature.ACCESS_OVERVIEW,
+  Feature.ANNOUNCEMENTS,
 ];
 
 @Injectable()
