@@ -4,9 +4,9 @@
  * This is the whole of the coordination between phase 2 and phase 3, and it
  * exists to guarantee one thing: **two `HocuspocusProvider`s are never attached
  * to the same `documentName` at once.** Two providers on one document would
- * mean two `IndexeddbPersistence` instances writing the same `page.<pageId>`
- * database and two sync handshakes racing each other — squarely inside the
- * class of failure the fork's version pin exists to avoid.
+ * mean two `PageDraftCache`s on the same `page.<pageId>.user.<userId>` journal
+ * and two sync handshakes racing each other — squarely inside the class of
+ * failure the fork's version pin exists to avoid.
  *
  * It is a claim, not a lock, because the two sides are not peers. `PageEditor`
  * must always win: the user navigating to a page cannot be made to wait for a

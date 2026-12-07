@@ -6,27 +6,29 @@ touching the git base, the lockfile, CI, or the collaboration/editor code.
 
 ## ⚠️ The one rule: base on release TAGS, never upstream `main`
 
-The fork's `main` = an upstream **release tag** (currently `v0.97.0`) + our feature commits,
+The fork's `main` = an upstream **release tag** (currently `v0.98.1`) + our feature commits,
 rebased on top. **Do not rebase onto `upstream/main`.**
 
 Why: unreleased upstream `main` can carry regressions no release has fixed yet. It did once: the
 Hocuspocus **v4 collab upgrade** (`upstream a55057db`, PR docmost#2351, with the shared-socket
 refcount in `collab-socket.ts`) made pages wipe their content to empty on navigation/reload
 (**docmost#2353**), and the fork sat on `v0.95.0` until upstream closed it with PR docmost#2373
-("fix: placeholder bug", in v0.96.0/v0.97.0). `v0.97.0` still contains `a55057db` and
-`collab-socket.ts`, so they are no longer the red flag — the reproduction below is. Plain
-`v0.97.0` and the rebased fork were soak-tested with it (two tabs, ~450 sidebar switches, ~140
-typed inserts, hard reloads, offline switch off and on, a DB trigger logging every `pages`
-write): 0 shrinks (smallest write 1355 bytes), every edit persisted, 0 server errors. Not
-covered: long-lived installs with old browser state, real Excalidraw/draw.io diagrams, socket
-drops mid-switch. Run the reproduction after any base change.
+("fix: placeholder bug", in v0.96.0). Later releases still contain `a55057db` and
+`collab-socket.ts`, so they are no longer the red flag — the reproduction below is. On the
+`v0.97.0` base, plain upstream and the rebased fork were soak-tested with it (two tabs, ~450
+sidebar switches, ~140 typed inserts, hard reloads, offline switch off and on, a DB trigger
+logging every `pages` write): 0 shrinks, every edit persisted, 0 server errors. v0.98 replaced
+the editor's local persistence (`PageDraftCache`, see **Offline editing**), so that result does
+not carry over — run the reproduction on every base change.
 
 ## Our feature commits (the fork's delta)
 
-On top of the `v0.97.0` base:
+On top of the `v0.98.1` base:
 
 - `feat: custom slugs for shared public pages (#4)` — public-share routing + slug migration
-- `feat: D2 diagram rendering (#5)` — client-only, `d2` code-block language (schema-neutral)
+- `feat: D2 diagram rendering (#5)` — client-only, `d2` code-block language (schema-neutral).
+  Upstream's `code-block-view.tsx` now tracks selection (and hides the source) only for mermaid
+  (`isMermaid`); the fork replaces that with `isDiagram` = mermaid or `d2`.
 - `local docker compose` — `docker-compose.local.yml` for local build/run
 - `feat: enable API keys / REST API (#6)` — native (non-EE) api-key backend
 - `feat: unlock natively-implemented EE feature flags (#8)` — flips license flags whose
@@ -42,20 +44,22 @@ On top of the `v0.97.0` base:
   module (see **MCP write surface** below). Also does not touch collaboration/persistence.
 - `feat(offline): service worker + PWA app shell (#17)`, `persist React Query cache (#18)`,
   `allow editing offline on previously-synced pages (#19)` and `background sync of offline edits
-  on reconnect (#20)` — see **Offline/PWA** below. #17/#18/#20 touch nothing on the
-  collaboration path; **#19 is the fork's one deliberate exception**, a small patch to
-  `page-editor.tsx` (+21 −9) that is re-implemented by hand whenever upstream reshapes that file
-  — done for v0.97.0 in `feat(offline): re-port the offline edit gate onto the shared collab
-  socket (#19)`. #20 adds *no further* lines to that patch.
+  on reconnect (#20)` — see **Offline/PWA** below. #17/#18 touch nothing on the collaboration
+  path; **#19 and #20 are the fork's deliberate exception**: a small patch to `page-editor.tsx`
+  that is re-implemented by hand whenever upstream reshapes that file, plus a background push that
+  drives upstream's `PageDraftCache`. On v0.98.1 both were rebuilt on upstream's per-user draft
+  cache: `feat(offline): re-port offline editing onto upstream's per-user draft cache`,
+  `announce refused edits and offer the user's version as a download` and `push offline edits
+  from upstream's draft journals in the background`.
 - `fix(offline): detect offline by reachability, not navigator.onLine` — the whole of #18–#20
   turned on `navigator.onLine`, which reports `true` with no network at all whenever a VPN
   interface is up, so offline editing did not work on a real deployment. See **Detecting offline**
-  below. Still zero `apps/server/` changes and *no further* lines in `page-editor.tsx`.
-- `feat(offline): attachment upload outbox (#21)` — Excalidraw saves and pasted/dropped media
-  while the server is unreachable, replayed through the #20 manager; plus self-hosted Excalidraw
-  fonts and `navigator.storage.persist()`. See **Attachment upload outbox** below. Zero
-  `apps/server/` changes, zero further lines in `page-editor.tsx`; the client call-site delta is
-  three files (both Excalidraw components and the paste/drop handler), each importing exactly one
+  below. Zero `apps/server/` changes.
+- `feat(offline): attachment upload outbox (#21)` — pasted/dropped media while the server is
+  unreachable, replayed through the #20 manager; plus self-hosted Excalidraw fonts and
+  `navigator.storage.persist()`. See **Attachment upload outbox** below. **The Excalidraw half is
+  currently unwired** on this base and needs re-porting onto upstream's diagram versions. Zero
+  `apps/server/` changes; the call-site delta is `editor-paste-handler.tsx`, importing one
   `features/offline` module.
 - `spike: vim keybindings (#26)` — client-only modal editing in the page editor, off by default
   behind a user preference (see **Vim keybindings** below). Server delta is one DTO field and one
@@ -64,89 +68,44 @@ On top of the `v0.97.0` base:
   (`core/personal-space`), letting a MEMBER own exactly one space (see **Personal spaces** below).
   Unlocks `Feature.PERSONAL_SPACES` in `FORK_ENABLED_FEATURES`. No client changes, no schema
   changes, no permission-model changes.
-- `fix(diagrams): report save failures and repair dangling attachment ids` — see **Dangling
-  diagram attachments** below. Client-only; the upstream-file delta is `drawio-menu.tsx` and
-  `excalidraw-menu.tsx`, plus one new shared module and its test.
-- `feat: native comment resolution` — the one endpoint the shipped client already calls
-  (`POST /comments/resolve`), letting a commenter resolve and re-open a comment thread (see
-  **Comment resolution** below). Unlocks `Feature.COMMENT_RESOLUTION` in `FORK_ENABLED_FEATURES`.
-  No client changes, no schema changes, no permission-model changes.
+- `fix(drawio): …` / `fix(excalidraw): report save failures and repair dangling attachment ids` —
+  upstream v0.98 rewrote diagram editing, so the menu changes are gone; only
+  `features/attachments/attachment-repair.ts` survives, used by the unwired Excalidraw outbox
+  path, and the server messages it matches no longer exist. See **Diagram attachments** below.
 - `fix(mcp): keep the native MCP server on @modelcontextprotocol/sdk v1` — see **MCP write
   surface** below.
 - `fix(offline): stop a tokenless provider's queued Close from closing the authenticated
-  provider (#19)` — the fork's third vendor patch (`@hocuspocus/provider`); see **Offline
-  editing** below.
-- `fix(editor): do not read a destroyed title editor when saving on navigation` —
-  `title-editor.tsx` `saveTitle` returns early for a destroyed editor. A full page load while the
-  server is unreachable, then in-app navigation, ran the unmount save on a destroyed title editor
-  (`TypeError` reading `'nodes'`) and dropped to the error boundary, switch or no switch. One
-  upstream-file line.
+  provider (#19)` — the fork's `@hocuspocus/provider` vendor patch; see **Offline editing** below.
 - `feat: native OIDC sign-in (#66)` — one env-configured OIDC provider (`core/oidc`), our own
   "Sign in with SSO" button and RP-initiated logout; no EE endpoints, no `auth_providers` rows, no
   migration. See **Native OIDC sign-in** below.
 - other commits not mentioned here
 
-With the single, documented exception of #19's gate patch and its `@hocuspocus/provider` patch,
-none of these touch the collaboration/persistence/page-load path — that's what keeps upstream
-adoption low-conflict.
+Dropped in the v0.98.1 rebase because upstream now covers them: native comment resolution
+(upstream moved `POST /comments/resolve` into core in v0.98.0) and the destroyed-title-editor fix
+(upstream rewrote `saveTitle`).
 
-## Dangling diagram attachments (drawio + Excalidraw)
+With the documented exception of #19/#20 and the `@hocuspocus/provider` patch, none of these
+touch the collaboration/persistence/page-load path — that's what keeps upstream adoption
+low-conflict.
 
-A diagram node stores a *pointer* (`attachmentId` + `src`), not the drawing, and **both node types
-overwrite that attachment in place on save** — which is what makes a dangling pointer fatal for
-them and merely cosmetic for images and other read-only attachments (those just render broken).
-`ATTACHMENT_NODE_TYPES` covers both, so everything below applies to drawio and Excalidraw alike.
-Two upstream paths leave that pointer aimed at nothing, and upstream reports neither:
+## Diagram attachments (drawio + Excalidraw)
 
-- **Copying a page to another space** mints a new attachment id for every diagram, rewrites the
-  node to it, then copies the files in a best-effort loop whose per-attachment failures are only
-  written to the server log (`page.service.ts`, `//TODO: best to handle this in a queue`); it also
-  silently **skips** any attachment whose row `pageId` differs from the source page. Either way
-  the copy points at an id that was never created ⇒ the overwrite answers **404 `Existing
-  attachment to overwrite not found`**.
-- **Copy-pasting a diagram node between pages** leaves the node referencing an attachment owned by
-  the other page ⇒ **400 `File attachment does not match`**.
+Upstream v0.98 rewrote diagram editing (`features/editor/components/common/use-diagram-editor.ts`,
+server `core/attachment/services/diagram-draft.service.ts`): a save publishes a **new numbered
+diagram version** (a new attachment id, `uploadFile(file, uploadTarget, { type,
+previousAttachmentId, publishId })`) instead of overwriting in place, pasted diagrams are
+re-uploaded as their own copy, failed saves are reported, and a failed scene load refuses to open
+the editor ("Could not load diagram"). The fork's save-failure and dangling-id repairs in
+`drawio-menu.tsx` / `excalidraw-menu.tsx` were therefore dropped; the server messages they matched
+(`Existing attachment to overwrite not found`, `File attachment does not match`) no longer exist.
 
-Note the storage drivers' `copy()` is a **silent no-op when the source is missing**
-(`if (await this.exists(from))` with no else), so a third shape exists — row present, bytes absent.
-That one reads 404 but saves fine, and re-saving repairs it on its own.
-
-Reported as: *"I get this when trying to update a drawio diagram"*, with only a bare 404 in the
-console, because `saveData(...).catch(() => {})` discarded the error at both call sites — the modal
-just sat there and the 60 s autosave retried in silence forever. Excalidraw had the identical
-disease with even less feedback (`handleSaveAndExit`'s `catch {}` kept the modal open and said
-nothing); it is immune only on the **load** side, which #21 already fixed. Its save path does not
-accidentally cover it either: `classifyUploadFailure` maps 404 to `no-access` and
-`shouldQueueAfterFailure` rethrows anything that is not a transport failure — correct, but it
-means a permanently unsaveable diagram.
-
-Three changes, all in the client:
-
-1. **A failed save is reported and keeps the modal open** (`close()` only on success), so the
-   drawing is never discarded. Autosave announces the first failure of a session and then stays
-   quiet; an explicit save always reports.
-2. **A dangling pointer repairs itself**: `isMissingOverwriteTarget`
-   (`features/attachments/attachment-repair.ts` — its own module, shared by both menus and
-   testable without mounting an embed) matches those two server messages *narrowly* and re-uploads
-   as a **new** attachment, re-pointing the node. Nothing is destroyed, the repair is idempotent,
-   and every other refusal — size limit, `Error processing file upload.`, the fork's page lock,
-   any transport failure — still fails loudly instead of quietly forking a second attachment.
-   For Excalidraw the repair lives in `saveExcalidrawOrQueue`'s online branch, beside the two
-   outbox repairs it already performs, and is checked **before** the queue fallback while
-   remaining inert for a transport failure (no `response` ⇒ no repair ⇒ the save queues under its
-   existing id, pinned by test). A superseded queued record is deleted after a repair: its id
-   names an attachment that does not exist, so replaying it could only 404 forever.
-3. **A failed scene load refuses to open the modal** (drawio only — Excalidraw got this in #21).
-   `fetch`
-   rejects only on transport failure, so a 404 resolved and `blob()` turned the JSON error body
-   into a valid-looking "scene"; the response status is now checked. Opening from `finally` handed
-   the user an empty canvas over a real diagram, whose next save or 60 s autosave would overwrite
-   it with a blank one. The `FileReader` is awaited too — `open()` used to run first, mounting the
-   embed with the *previous* diagram's XML.
-
-Not fixed here, deliberately: the server-side copy loop still fails silently, and existing dangling
-pointers stay dangling until someone saves that diagram. Fixing the loop means editing upstream
-server code this fork otherwise leaves alone.
+Still true and not fixed here: **copying a page to another space** mints a new attachment id for
+every diagram, rewrites the node, then copies the files in a best-effort loop whose failures only
+reach the server log (`page.service.ts`, `//TODO: best to handle this in a queue`); it also skips
+any attachment whose row `pageId` is not a copied page, and the storage drivers' `copy()` is a
+silent no-op when the source is missing. Such a copy points at nothing, and opening it for editing
+fails with "Could not load diagram". Fixing the loop means editing upstream server code.
 
 ## MCP write surface (`core/mcp`, issue #15)
 
@@ -184,7 +143,7 @@ Creation uses the web app's split gate (parent page ⇒ edit on the parent; spac
 mean editing collaboration code, which is the one area this fork keeps untouched.
 
 **SDK version.** `core/mcp` is written against `@modelcontextprotocol/sdk` v1 (`McpServer`,
-`StreamableHTTPServerTransport` on the raw Node request). v0.97.0 replaced it with v2
+`StreamableHTTPServerTransport` on the raw Node request). Upstream replaced it in v0.97.0 with v2
 `@modelcontextprotocol/server@2.3.1`, which only EE uses, so the fork re-adds `sdk@1.32.1`
 (upstream's last v1) plus the two overrides upstream kept for its transitive deps
 (`express-rate-limit 8.2.2`, `ip-address 10.7.3`). Porting to v2 (already in the tree) means a
@@ -198,7 +157,7 @@ Phase 1a of the offline plan (tracking issue #22): a service worker that makes t
 (JS/CSS/fonts/icons/locales) load with no network. Data persistence is #18, offline editing is
 #19, background sync is #20 and the attachment upload outbox is #21, all below. Nothing in
 **this** sub-section touches `apps/server/` or the collaboration/persistence path — the whole
-feature makes zero server changes, and only #19 patches a collaboration-adjacent client file.
+feature makes zero server changes, and only #19/#20 touch collaboration-adjacent client code.
 
 **Hand-rolled, not `vite-plugin-pwa`.** `vite-plugin-pwa` 1.3.0 does install and build fine on
 this base (its peer range includes `vite ^8`, and `injectManifest` works under rolldown — both
@@ -210,23 +169,28 @@ only be identified reliably from the **module graph**; and it costs +55 packages
 lines in a repo where the lockfile is load-bearing. The replacement adds **zero dependencies**.
 
 - `build/precache-manifest.ts` — pure classification of the finished bundle into `core`
-  (required, fetched during `install`; measured 34 entries / 4.60 MB: entry + its static import
-  closure + their CSS + woff2 fonts + icons + `manifest.json`) and `optional` (best effort,
-  warmed after activation; measured 56 entries / 10.49 MB: mermaid + D2). Splitting the two is
-  the whole point: a flaky network must not be able to prevent activation. Verified in a browser
-  — the worker activates with 34 entries cached, then warms to 90.
+  (required, fetched during `install`: entry + its static import closure + their CSS + woff2
+  fonts + icons + `manifest.json`) and `optional` (best effort, warmed after activation: the
+  diagram renderers, Excalidraw's Latin fonts). Splitting the two is the whole point: a flaky
+  network must not be able to prevent activation. Measured on v0.98.1 (`vite build`): **134 core
+  (3.27 MB) / 34 optional (8.30 MB)**.
 
-  Selection is by **module id**, never by file name, because rolldown emits opaque hashed chunks
-  (`chunk-Z5NKEFVG-*.js`, `browser-D2tXIcaq.js`). `OPTIONAL_MODULE_MARKERS` names the two
-  libraries **and our own lazy wrapper chunks** (`code-block/mermaid-view`, `code-block/d2-view`).
-  The wrappers are not optional trivia: they are what the app actually imports, they contain no
-  library module of their own, and caching the library without them fails offline with
-  `Failed to fetch dynamically imported module` — observed in a real offline browser run before
-  the markers were added. Do **not** replace this with a reverse walk of the import graph;
-  mermaid shares vendor chunks with Excalidraw, so walking backwards sweeps in unrelated lazy
-  features (measured: 56 entries → 122, dragging in Excalidraw and all of its locale chunks).
-  Because the wrapper markers are source paths, moving a diagram view would silently drop it —
-  `unmatchedOptionalMarkers()` makes the build **warn** when a marker matches nothing.
+  Selection is by **module id**, never by file name, because rolldown emits opaque hashed chunks.
+  `OPTIONAL_MODULE_MARKERS` names the libraries **and our own lazy wrapper chunks**
+  (`code-block/mermaid-view`, `code-block/d2-view`). The wrappers are what the app actually
+  imports; caching a library without its wrapper fails offline with `Failed to fetch dynamically
+  imported module`. Do **not** replace this with a reverse walk of the import graph: shared vendor
+  chunks sweep in unrelated lazy features (measured on v0.97.0: 56 entries → 122, dragging in
+  Excalidraw and all of its locale chunks). `unmatchedOptionalMarkers()` makes the build **warn**
+  when a marker matches nothing.
+
+  ⚠️ **Open on v0.98.1: mermaid.** Upstream now renders mermaid with the `pele` library
+  (`mermaid-view.tsx` imports `pele/lazy`, which loads one chunk per diagram type with dynamic
+  `import()`), and the `mermaid` package is gone. The `/node_modules/mermaid/` marker therefore
+  matches nothing and every build warns about it; `pele` is not a marker, so its per-type chunks
+  are only runtime-cached after first use, and a mermaid diagram type never rendered online will
+  not render offline. Replacing the marker with `/node_modules/pele/` has not been done or
+  measured.
 - `build/service-worker-plugin.ts` — the Vite plugin. Classifies in `generateBundle`, then in
   `closeBundle` runs a second isolated Vite build that compiles `sw/sw.ts` into a classic IIFE.
 - `sw/routes.ts`, `sw/cache-policy.ts` — pure decision logic, unit tested (a service worker
@@ -317,10 +281,10 @@ wrapped, never replaced. Three new dependencies (`@tanstack/react-query-persist-
   incident, in decreasing order of load-bearing:
   - the **buster is now `APP_VERSION+APP_BUILD_ID`** (`features/offline/build/build-id.ts`:
     `BUILD_ID` build arg → git short SHA → build timestamp, so an arg-less Docker build still
-    rotates), because the fork's package version is the base's (0.97.0) on *every* build and a version-only
-    buster never discarded anything. **Stated cost:** every deploy now discards the whole
+    rotates), because the fork's package version is the base's on *every* build and a
+    version-only buster never discarded anything. **Stated cost:** every deploy now discards the whole
     persisted query cache — one refetch cycle per device per deploy. Offline *edits* are
-    untouched (`page.*` ydocs, dirty registry and outbox are separate databases), but a device
+    untouched (draft journals, dirty registry and outbox are separate databases), but a device
     that is offline across a deploy boots without its read cache; acceptable against a
     poisoned store surviving forever, and the same trade `clearOfflineData()` already makes.
   - the **api client rejects 2xx HTML answers** on non-exempt `/api` endpoints
@@ -354,514 +318,326 @@ wrapped, never replaced. Three new dependencies (`@tanstack/react-query-persist-
   observer is active yet and `refetchType: "active"` would match nothing.
 - **The two session exits are NOT the same call, and must not be re-unified.** `handleLogout`
   runs `clearOfflineData()`; the 401 handler's `redirectToLogin` runs
-  `clearOfflineDataOnSessionExpiry()` (`session-expiry.ts`). ⚠️ **This is a deliberate,
-  documented narrowing of #18's stated behaviour, justified by phases 2/3 changing what is at
-  stake since #18 was written.** #18 specified cleanup on both exits for *privacy on a shared
-  machine*, when a `page.<pageId>` database held nothing but a cached copy of content the server
-  already had. Since phase 2 it can hold the **only** copy of the user's work, and since phase 3
-  the dirty registry is the only index of which ones do — so the original behaviour meant a
-  token expiring after a long offline period, "log out all devices", an admin revoking a
-  session, or a server restart with a rotated `APP_SECRET` silently and permanently destroyed
-  unsynced edits. Found by an adversarial audit and reproduced end to end.
-  An explicit logout is the user saying they are done with this device: it still erases
-  everything, unconditionally. A 401 is *the session expired*, not *the user left*, so it keeps
-  exactly what is needed to recover the work — the `page.*` database of every page the dirty
-  registry lists, the sync markers for **those pages only** (a marker without its document is
-  the state the gate now refuses to trust), and the registry itself — and erases everything
-  else. With nothing pending it is byte-for-byte the logout path.
-  **The explicit logout's client-side exit is unstoppable** (`logout-exit.ts`, PR #42 review
-  BUG 2): `handleLogout` used to `await logout()` before the cleanup, so logging out while the
-  server was unreachable rejected with a transport error, ran no cleanup, never navigated, and
-  wedged the app on a stuck error screen that survived reload — defeating the shared-machine
-  privacy exit at exactly the moment it matters (people log out as they walk away). The server
-  call is now best-effort; `clearOfflineData()` and the navigation to the login page always run.
-  **The unavoidable residue, stated plainly:** an offline logout cannot invalidate the
-  server-side session — the `authToken` cookie is httpOnly (script cannot delete it) and the
-  revoking `POST /api/auth/logout` never reached the server — so the session survives
-  server-side until it expires. Everything under the client's control (offline stores, memory,
-  the tab itself) is still torn down unconditionally.
-  Upstream (v0.97.0) also calls `deleteLocalPageData()` (`lib/local-page-data.ts`, every `page.*`
-  database) in `handleLogout`; kept, before `performLogoutExit`, and redundant with
-  `clearOfflineData()`. Its other caller, the OAuth consent page's "switch account"
-  (`ee/oauth/pages/oauth-consent.tsx`), runs only that and `logout()`, not `clearOfflineData()`;
-  it is unreachable on the fork today (EE-only endpoint), and sign-in reconciliation would erase
-  a foreign store if it ever ran.
+  `clearOfflineDataOnSessionExpiry()` (`session-expiry.ts`). ⚠️ **This is a deliberate narrowing
+  of #18's stated behaviour.** #18 specified cleanup on both exits for *privacy on a shared
+  machine*, when local page data held nothing but a cached copy of content the server already
+  had. With offline editing it can hold the **only** copy of the user's work, so wiping it on a
+  401 meant a token expiring after a long offline period, "log out all devices", an admin
+  revoking a session, or a rotated `APP_SECRET` silently destroyed unsynced edits.
+  An explicit logout is the user saying they are done with this device: it erases everything,
+  unconditionally, every `page.*` database included. A 401 is *the session expired*, not *the
+  user left*: it **never deletes upstream's per-user draft journals**
+  (`page.<pageId>.user.<userId>`, matched by `isUserDraftDatabase`, kept via
+  `keepUserDraftDatabases`), keeps the legacy `page.<pageId>` database of every page the dirty
+  registry lists, the registry itself and a non-empty upload outbox, and erases everything else.
+  Sign-in reconcile's erase keeps the journals too. **Consequence, stated plainly:** the kept
+  journals are full local copies of every page that account opened (server-confirmed updates
+  plus drafts), so a 401 is no longer byte-for-byte the logout path even with nothing pending,
+  and after an account switch the previous account's journals stay on disk until that account
+  logs out — upstream's own behaviour. What keeps them out of another account's session is the
+  collab token's `sub` check online (`auth-query.tsx`, upstream) and the owner-id comparison in
+  the offline edit gate; the ownership rules below are defence in depth.
+  **The explicit logout's client-side exit is unstoppable** (`logout-exit.ts`): logging out
+  while the server is unreachable used to reject on the transport error, run no cleanup and
+  wedge the app. The server call is now best-effort; `clearOfflineData()` and the navigation to
+  the login page always run. **The unavoidable residue:** an offline logout cannot invalidate the
+  server-side session (the `authToken` cookie is httpOnly and the revoking `POST
+  /api/auth/logout` never arrived), so it survives server-side until it expires.
+  Upstream's `deleteLocalPageData()` (`lib/local-page-data.ts`) still runs first in
+  `handleLogout` and is **not redundant**: besides the `page.*` databases it is the only thing
+  that clears upstream's `unsaved-page-update:*` localStorage draft backups. Without
+  `indexedDB.databases()` it deletes no database, which is why `clearOfflineData()`'s fallback
+  derives both `page.<id>` and `page.<id>.user.<uid>` names from the query cache. Its other
+  caller, the OAuth consent page's "switch account" (`ee/oauth/pages/oauth-consent.tsx`), is
+  unreachable on the fork (EE-only endpoint).
 - **Preserved data must be provably owned, and the readers enforce it themselves**
-  (`data-ownership.ts`). The first version of the 401 fix preserved first and settled ownership
-  later, from a localStorage note that one cleanup hook consulted — and an audit reached the
-  *next user's session* through it three ways: an unrecorded owner read as "same user"; the hook
-  gated on the offline-editing switch, so declining the feature declined the privacy cleanup;
-  and the hook consuming its notice on the first sign-in while leaving the data, so the second
-  sign-in found no notice and checked nothing. Every one ended with the previous user's text on
-  screen **and pushed to the server under the new user's identity**. Four rules now hold, and
-  they are deliberately redundant because three failures of one hook is a diagnosis:
+  (`data-ownership.ts`). An earlier 401 fix preserved first and settled ownership later, from a
+  localStorage note one cleanup hook consulted, and an audit reached the *next user's session*
+  through it three ways (an unrecorded owner read as "same user"; the hook gated on the switch;
+  the hook consuming its notice on first sign-in). Four rules now hold, deliberately redundant:
   0. **Every authenticated boot stamps the disk** (`use-offline-resync.ts`), strictly *after*
      reconcile has decided — stamping first would relabel data reconcile was about to identify
-     as somebody else's. Before this the stamp was written only at 401 time, and two paths left
-     data unstamped: `redirectToLogin` does not await the cleanup before assigning
-     `window.location.href`, and a user landing straight on `/auth/login` never fires a 401 at
-     all. Reconcile no longer reads a missing stamp as "yours" either: **unstamped *with records
-     present* erases**, so the guarantee survives a stamp write that fails. A fresh browser has
-     no records and never pays for it. The localStorage hint is re-written in the same breath,
-     because reconcile's erase path drops it and a 401 later in that session would otherwise
-     find no hint and destroy the new user's pending work.
+     as somebody else's. Reconcile does not read a missing stamp as "yours": **unstamped *with
+     records present* erases** (dirty registry or outbox). A fresh browser has no records and
+     never pays for it. The localStorage hint is re-written at the same time, because reconcile's
+     erase path drops it.
   1. **Nothing is preserved without a provable owner.** No owner hint, or the IndexedDB stamp
-     cannot be written ⇒ this is the logout path, work included. Losing work in a case that
-     should not arise beats handing it to a stranger.
-  2. **The owner lives beside the data**, under a reserved key *in the dirty-page store*, not in
-     localStorage. localStorage carries only a hint, because the axios 401 handler has no async
-     boundary to read IndexedDB on; it is never what a reader trusts.
+     cannot be written ⇒ the 401 takes the erase path (journals still kept, as above).
+  2. **The owner lives beside the data**, under a reserved key *in the dirty-page store*.
+     localStorage carries only a hint, because the axios 401 handler has no async boundary to
+     read IndexedDB on; it is never what a reader trusts.
   3. **Reconciliation is triggered by the presence of the data**, never by a notice, and runs
-     **unconditionally on sign-in** — `useOfflineDataOwnership()` takes no `enabled` argument, so
-     there is nowhere for the switch to be consulted. Mismatch *or* unreadable ⇒ erase.
-  4. **The readers refuse on their own account.** `offlineDataIsOurs()` starts false; the editing
-     gate and the resync manager both require it. A missed cleanup degrades to "data sits inert
-     on disk" instead of "data appears in someone else's session".
-  What this does **not** cover, stated plainly: `page-editor.tsx` binds `IndexeddbPersistence`
-  for every page it opens, and that is collaboration code the fork does not touch — so a foreign
-  document still on disk when a page is opened would merge. Rules 1 and 3 are what stop such a
-  document existing; rule 4 is defence in depth for the window in between.
-  The preservation is announced: a notice is written for the login page
-  (`unsynced-recovery-notice.tsx`) and the resync manager pushes the edits on the next sign-in.
-  The notice is an announcement only — **never a trigger for anything**, which is what leak (3)
-  was.
-- **Preservation follows what the user was promised.** `dirty-tracking.ts` records edits made
-  while the provider is *disconnected*, but the phase-2 "your changes could not be saved to the
-  server" banner appears on a *connected* session whose writes the server refuses. Those edits
-  are registered too, from the same tick that raises the banner, so the preservation set matches
-  the promise. And an **unreadable registry preserves everything** rather than reading as
-  "nothing is pending" — that reading is precisely how the original defect destroyed work.
+     **unconditionally on sign-in** — `useOfflineDataOwnership()` takes no `enabled` argument.
+     Mismatch *or* unreadable ⇒ erase.
+  4. **The readers refuse on their own account.** `offlineDataIsOurs()` starts false; the edit
+     gate (via `useOfflineDataOwnerId`) and the resync manager both require it.
+  The login-page notice (`unsynced-recovery-notice.tsx`) names the registry's pages (blocked and
+  legacy entries) and the queued-uploads count; pages whose only pending work is journal drafts
+  are not listed, and with neither the notice is not shown. The notice is an announcement only —
+  **never a trigger for anything**. An **unreadable registry preserves everything** rather than
+  reading as "nothing is pending".
 - **`clearOfflineData()` itself** stops persistence *first* so a throttled write cannot restore
-  what it erases, then drops the dehydrated cache, every `page.*` y-indexeddb database (a
-  pre-existing leak that predates this work) and the SW runtime caches. Two deliberate
-  omissions:
-  it **keeps the build's precache** (compiled assets only, and an activated worker never re-runs
-  `install`, so deleting it would break offline boot until the next deploy); and it **does not
-  `deleteDatabase` its own store**, only clears its records — idb-keyval holds the connection
-  open with no `versionchange` handler, so the delete parks as `blocked` and then blocks every
-  later `indexedDB.open` of that name for the life of the document.
+  what it erases, then drops the dehydrated cache, the `page.*` databases (all of them on logout),
+  the retired `docmost-offline-sync` marker database, the dirty registry, the outbox and the SW
+  runtime caches. Two deliberate omissions: it **keeps the build's precache** (compiled assets
+  only; an activated worker never re-runs `install`, so deleting it would break offline boot
+  until the next deploy); and it **does not `deleteDatabase` its own store**, only clears its
+  records — idb-keyval holds the connection open with no `versionchange` handler, so the delete
+  parks as `blocked` and then blocks every later `indexedDB.open` of that name.
 
-### Offline editing (issue #19) — ⚠️ the fork's one exception to "don't touch collab code"
+### Offline editing (issue #19) — ⚠️ the fork's exception to "don't touch collab code"
 
-Phase 2 makes a previously-synced page **editable with no connection**. It is the only part of
-this fork that patches a collaboration-adjacent file, and the patch is deliberately tiny.
+Phase 2 makes a previously-synced page **editable with no connection**. Since v0.98 upstream does
+most of the work itself: `PageDraftCache` (`features/editor/hooks/page-draft-cache.ts`, opened by
+`hooks/use-page-ydoc.ts`) replaced y-indexeddb with a per-user IndexedDB journal,
+`page.<pageId>.user.<userId>`, whose store `updates` holds server-confirmed updates and store
+`custom` holds unacknowledged drafts keyed `["draft", ownerGuid, seq]`. Each draft owner is
+guarded by a Web Lock, `hasCachedDocument` reports whether a confirmed document was restored, the
+drafts are replayed when a writable connection authenticates, and a refusal is rolled back with
+`discardRejectedChanges()`. Once the collaboration room is mounted, upstream already edits
+offline. What upstream does not do is **mount the room without a collab token** — `collab-token`
+is a live JWT and never persisted, so an offline boot stays on the static copy — and that is
+what the fork adds.
 
 **The standing cost, stated plainly.** `apps/client/src/features/editor/page-editor.tsx` is
-upstream's collaboration editor, and upstream reshapes it (the Hocuspocus v4 / `collab-socket.ts`
-rewrite landed in v0.96.0). **When it changes shape this patch will not apply and must be
-re-implemented by hand against the new file** — do not resolve it as a merge conflict and hope;
-the v0.97.0 rebase did it as one dedicated commit. Everything else in the feature lives in
-`features/offline/` and rebases cleanly. The patch is `+21 −9` and consists of five things:
+upstream's collaboration editor, and upstream reshapes it. **When it changes shape this patch must
+be re-implemented by hand against the new file** — do not resolve it as a merge conflict and
+hope. `git diff v0.98.1 -- apps/client/src/features/editor/page-editor.tsx` is +26 −7, of which
+the vim wiring (imports, an effect and `VimStatusIndicator`) is +20; the offline part is:
 
-1. one import from `features/offline/offline-editing.ts` (a barrel that exists purely so this is
-   *one* import statement to re-create);
-2. `useMountCollabRoomOffline()` in `PageEditor`: upstream renders the `HocuspocusRoom` only once
-   `collab-token` has loaded, and that query is never persisted, so an offline boot would stay
-   static forever. The room may also mount tokenless (`token={collabQuery?.token}`) while the
-   switch is on, offline data is proven ours and the server is unreachable, latched for the page.
-   The shared socket is only acquired with a token, so nothing connects; when the token arrives
-   the room swaps in an authenticated provider (and a new `Y.Doc`) by itself;
-3. `useEditorOfflineEditGate({ pageId, provider, isLocalSynced, connectionStatus })` in
-   `CollabPageEditor`, with the room's provider;
-4. one widened condition — `showStatic` may also flip false when the gate allows it, in addition
-   to the existing first-`Connected`-and-synced path;
-5. `onAuthenticationFailed` now asks `isCollabTokenExpired()` instead of calling
-   `jwtDecode(collabQuery?.token)` (which **throws** on the undefined token an offline boot
-   produces, since `collab-token` is deliberately never persisted), and reports a non-expired
-   failure instead of swallowing it.
+1. one import line from `features/offline/offline-editing.ts` (a barrel that exists purely so
+   this is *one* import to re-create), replacing upstream's `jwtDecode` import;
+2. `usePageYdoc(...)` wrapped in `useRefusedEditsNotice(..., pageId)` (see **Refused edits**);
+3. `const mountOffline = useMountCollabRoomOffline(pageId, localDoc?.hasCachedDocument,
+   user?.id)` and `(hasCollabToken || mountOffline)` in `canMountEditor`;
+4. `isCollabTokenExpired(collabQuery?.token)` in `handleAuthenticationFailed` instead of
+   `jwtDecode`, which **throws** on the undefined token an offline boot produces;
+5. `token={collabQuery?.token}` on the `HocuspocusRoom`.
 
-Upstream's room, provider and `IndexeddbPersistence` effect are untouched. No ydoc is ever seeded
-from REST content.
+`page-editor.offline-mount.test.tsx` renders the real `PageEditor` and fails if the mount or the
+refused-edits wiring is dropped — which is what a "take theirs" rebase resolution does silently.
 
-**The invariant.** *A document that has never completed a real remote sync in this browser, and
-is not actually holding content right now, is never editable.* `sync-markers.ts` writes a
-per-page marker only when the **provider instance's own** `synced` is true on a `Connected`
-socket. `canEditWithoutConnection()` is pure and its thirty-two-row truth table is a test.
+**The gate** (`offline-edit-gate.ts`, `canEditWithoutConnection` pure and table-tested) lets the
+room mount tokenless only when all hold: the switch is on; `hasCachedDocument` is true (a page this
+browser never synced for this user has no confirmed document and is never editable); the offline
+data is settled as ours **and its owner id (`useOfflineDataOwnerId`) equals the editor's user
+id** — the editor takes its user from `useCurrentUser()`, which can be a restored previous
+account, and with no token there is no `sub` check; and the server is unreachable
+(`reachability.ts`). The verdict is latched per page (`PageEditor` is keyed by page), and the
+latch never outlives a change of user. With no token the shared socket is never acquired; when
+the token arrives the room swaps in an authenticated provider and upstream's sync and draft
+replay take over. `hasCachedDocument` replaced the fork's own sync markers and content check
+(`sync-markers.ts`, `doc-content.ts`, deleted); the fork's dropped-write warning
+(`unsynced-changes.ts`) and dirty tracking (`dirty-tracking.ts`) are deleted too, because
+upstream now handles `SyncStatus(0)` itself.
 
-- **The marker alone is not enough, and the code no longer pretends it is.** The marker store
-  and the page's `page.<pageId>` document are two independent IndexedDB databases and can
-  disagree: delete only the document and the marker survives, `isLocalSynced` goes true for the
-  empty database exactly as for a populated one, and the gate opened a **live, editable, blank**
-  editor above the words "changes are saved locally". Found by an adversarial audit of the
-  merged phases. The predicate now also requires `hasDocContent()` (`doc-content.ts`), which
-  asks the document itself via `Y.encodeStateVector` — a doc nothing has ever been written to
-  encodes to a single zero byte. A *synced but empty* page still opens; "never synced" is the
-  state being rejected.
-- The gate keeps the provider in its **own ref** (`useEditorOfflineEditGate`, set from a layout
-  effect) and reads it from the timer, because `HocuspocusRoom` replaces its provider — and
-  `Y.Doc` — whenever the token changes, from an effect that runs *after* the editor's, so for one
-  pass the editor still holds the previous one. A destroyed provider still reports
-  `synced === true`, which would mark a page the server never acknowledged. The bundle's `pageId`
-  is read from the provider's own document name (`page.<pageId>`) and the hook refuses to act
-  unless it matches the page it was asked about, a local, tested condition; dirty tracking
-  re-attaches whenever the document changes. The hook still holds *which page* is known synced
-  (and which is known populated) rather than a boolean, for the same reason.
-- **A tokenless provider must not close its successor** (`patches/@hocuspocus__provider@4.5.0.patch`,
-  the fork's **third vendor patch**, pinned to hocuspocus 4.5.0 — rebase or drop it on upgrade).
-  Destroying the tokenless provider calls `detach()`, whose `CloseMessage` is addressed only by
-  document name; on the never-opened shared socket it was queued, flushed after the authenticated
-  provider's Auth, and the server closed *that* provider's document connection — live edits then
-  reached only IndexedDB until the 30 s no-message timeout recycled the socket. The same hit an
-  offline X → Y → X navigation or an expired-token reconnect with the switch off. The patch sends
-  the Close only while the WebSocket is open: a socket that is not open has no server-side
-  document connection left to close. Pinned by `tokenless-provider-close.test.ts` (real provider
-  classes, fake WebSocket). Browser-verified on the final image: a post-reconnect edit reached the
-  server ~0.4 s after a ~20 s outage, same as an online control.
-- The gate also requires that **the server is unreachable** (`reachability.ts`, see **Detecting
-  offline** below). Not in the issue's predicate; added so that every behavioural difference is
-  confined to sessions that cannot reach the server — an ordinary session takes the same path
-  with the switch on as with it off, including the data-loss repro. This term read
-  `navigator.onLine === false` until it was found to be **the reason offline editing did not work
-  at all on a machine with a VPN configured**; a session that can reach the API but not the
-  collaboration WebSocket (blocked upgrade, hostile proxy) still stays read-only, since the probe
-  is an HTTP request.
-- **Dropped writes are surfaced, never resolved by discarding.** The server marks a connection
-  `readOnly` for space READERs, page-level restrictions, **the fork's page lock** and trashed
-  pages (`authentication.extension.ts`), then answers each update with `SyncStatus(false)`.
-  Hocuspocus's provider (4.5.0, unchanged from 3.4.4) has no `false` branch in
-  `applySyncStatusMessage` — no event, no error — so `unsyncedChanges` never drains and the local
-  doc silently diverges. The provider
-  *does* expose the counter as a property, a `hasUnsyncedChanges` getter and an `unsyncedChanges`
-  event, but a dropped write produces **no transition**, so the event cannot detect it; only
-  elapsed time distinguishes a dropped write from a slow one. `unsynced-changes.ts` therefore
-  samples the counter every second and warns after 10 s of a non-draining counter on a live,
-  synced connection. The warning clears only when the counter reaches zero. With upstream's
-  `flushDelay: 500` the counter moves once per flushed batch and the server answers each batch
-  once, so detection is unchanged.
-- **The lock reaches collaboration only through `canUserEditPage`**, which reports a locked page
-  as a restriction the user may read but not edit; v0.97.0's rewritten `getAccess` (checked with
-  `skipCache`) turns that into `readOnly`. Known gap, not applied: v0.97.0 demotes *live*
-  connections on permission changes via `CollabAccessService.recheckAccess`, but
-  `POST /pages/lock` does not call it, so a lock reaches an already-connected writer only on
-  reconnect (same as v0.95.0); the fix is one `recheckAccess({ pageIds })` call in the handler.
-  Test gap: `authentication.extension.page-lock.spec.ts` mocks `canUserEditPage`, and the
-  `is_locked` → synthetic-restriction mapping in `page-permission.repo.ts` has no direct test, so
-  a rebase that resolves that file as "theirs" stays green.
+**A tokenless provider must not close its successor** (`patches/@hocuspocus__provider@4.9.0.patch`,
+ported from 4.5.0 and still needed on 4.9.0 — rebase or drop it on upgrade). Destroying the
+tokenless provider calls `detach()`, whose `CloseMessage` is addressed only by document name; on
+the never-opened shared socket it was queued, flushed after the authenticated provider's Auth,
+and the server closed *that* provider's document connection. The patch sends the Close only
+while the WebSocket is open. Pinned by `tokenless-provider-close.test.ts` (real provider classes,
+fake WebSocket) and `tokenless-room.test.ts`.
+
+**Refused edits** (`refused-edits.tsx`). The server marks a connection read-only for space
+READERs, page-level restrictions, **the fork's page lock** and trashed pages, and answers a write
+with `SyncStatus(0)`. Upstream rolls refused edits back (`discardRejectedChanges`) on three
+paths — `SyncStatus(0)`, an access change to `none`, and an authentication failure with 403/404
+— **without telling the user**. Decision: keep upstream's rollback; the fork wraps
+`discardRejectedChanges` so that, when pending edits are discarded, a persistent red
+notification ("Changes not accepted") offers **"Download my version"**: the document as it
+stood just before the rollback, as Markdown (lossy for diagrams, embeds and other rich nodes).
+Not gated on the switch. This replaces the old "nothing may ever discard it" guarantee for edits
+made in the open session; drafts inherited from other tabs or sessions are kept by upstream as
+`WAIT_FOR_WRITE` and replayed later. (On the `SyncStatus(0)` path upstream also stores a
+`refused-copy` record in the journal; no UI reads it.) The wrapper also registers the open editor's cache for
+background sync (`registerOpenPageDrafts`, see #20).
+
+**The lock reaches collaboration only through `canUserEditPage`**, which reports a locked page as
+a restriction the user may read but not edit, turned into `readOnly` by the server's access
+check. Known gap, not applied: `CollabAccessService.recheckAccess` demotes *live* connections on
+permission changes, but `POST /pages/lock` does not call it, so a lock reaches an
+already-connected writer only on reconnect; the fix is one `recheckAccess({ pageIds })` call in
+the handler. Test gap: `authentication.extension.page-lock.spec.ts` mocks `canUserEditPage`, and
+the `is_locked` → synthetic-restriction mapping in `page-permission.repo.ts` has no direct test.
+
 - **The switch is `localStorage`, default off** (`offline-editing-settings.ts`, key
-  `docmost.offline-editing`), not a server-side user preference: the fork makes no
-  `apps/server/` changes here, and a setting that gates *offline* behaviour has to be readable
-  on the boot where there is no network. With it off, nothing in phases 2/3 is read or written,
-  neither the marker nor the dirty-page database is created, no banner renders, no background
-  sync loop exists and the title editor behaves exactly as upstream — that is what makes the
-  phase safe to merge. Consequence: a page must be opened online **after** the switch is turned
-  on before it can be edited offline.
-  One exception: the cross-account ownership check runs regardless of the switch (see the
-  session-exit section above), so `docmost-offline-dirty` is created — empty, never written to —
-  on every authenticated boot. A safeguard that a feature toggle can disable is not a safeguard.
-  **The switch does not make the app byte-identical to upstream, only the editor.** Phases 1a
-  and 1b are unconditional by design: the service worker registers and precaches, the query
-  cache is dehydrated into `docmost-offline`, the update check runs every 30 minutes and the
-  "Offline — showing saved content" pill appears, switch or no switch. Earlier wording here and
-  in `offline-editing-settings.ts` said "byte-identical to upstream" without that qualification.
+  `docmost.offline-editing`): a setting that gates *offline* behaviour has to be readable on the
+  boot where there is no network. With it off the room never mounts tokenless, no offline banner
+  renders, no background sync loop exists and the title editor behaves as upstream. A page must
+  be opened online (as this user) before it can be edited offline. **The switch does not make
+  the app identical to upstream**: the service worker, the persisted query cache, the
+  connectivity pill, the cross-account ownership check (which creates the empty
+  `docmost-offline-dirty` database on every authenticated boot) and the refused-edits notice
+  all apply switch or no switch.
+- **Banners** (`offline-editing-banner.tsx`, rendered from `full-editor.tsx`): only the grey
+  "Offline — changes are saved locally…" banner is live. The red "no longer available" and
+  orange "could not be saved" branches remain in the component, but nothing calls
+  `reportPageUnavailable` or `setUnsyncedChangesWarning` any more (`offline-edit-state.ts`);
+  refusals surface through the refused-edits notification instead.
 - **The page title stays offline-disabled** (tooltip: "Title editing requires a connection").
   It is not in the Yjs document — `title-editor.tsx` saves it through a debounced
-  `POST /api/pages/update` with no optimistic write and no retry — so an offline title edit is
-  lost in silence. A title outbox is out of scope for #19.
+  `POST /api/pages/update` with no queue or retry, so offline it fails with "Failed to save page
+  title". A title outbox is out of scope.
 
-Known limitations, all documented rather than hidden: the switch also gates the dropped-write
-warning and the title lock, so both bugs remain reachable in their pre-existing form with the
-switch off. `showStatic` and its latch now live in `CollabPageEditor`, remounted per page
-(`page.tsx` `key={page.id}`), so the earlier global-latch limitation (a never-visited page opened
-*after* an offline-editable one showing an empty live editor) should no longer apply; only the
-first-page order has been re-verified in a browser.
+Known limitations:
+- After a **long** outage, if the shared socket is already open when the token arrives, a stale
+  Close from the tokenless provider can still reach the authenticated provider: a ~30 s stall
+  until the socket's no-message timeout recycles it, self-recovering, nothing lost (edits are in
+  the journal). Upstream has the same shape on token refresh. Deferred by decision.
+- The cross-account guard cannot help on a boot that is **offline from the start**: without the
+  server the client cannot tell accounts apart, so the cached user is the settled owner.
 
 ### Background sync on reconnect (issue #20)
 
-Phase 3 removes the "next time you open that page" clause from phase 2: edits made offline are
-pushed on reconnect **without the user re-opening anything**. All of it lives in
-`features/offline/`; `page-editor.tsx` gains **zero further lines**, and so does every other
-upstream file — the loop is hosted by `OfflineIndicator`, which `layout.tsx` already mounts.
+Phase 3 pushes offline edits on reconnect **without the user re-opening anything**. It lives in
+`features/offline/`, hosted by `OfflineIndicator` (which `layout.tsx` already mounts), and adds no
+lines to `page-editor.tsx` beyond #19's. It does drive upstream's `PageDraftCache` from outside
+the editor, which is why it counts as collaboration-adjacent.
 
-The shape is a registry plus a serial loop: `dirty-pages.ts` (its own IndexedDB database, for
-the same `NotFoundError` reason as the sync markers) records a page when the phase-2 hook sees a
-local edit on a disconnected provider; `resync-manager.ts` walks it one page at a time;
-`resync-page.ts` decides what happened to each; `resync-session.ts` builds the actual providers.
+- **Which pages to push is read from upstream's journals** (`draft-journals.ts`,
+  `listPagesWithDrafts`): every `page.<id>.user.<uid>` database of the *verified* user whose
+  `custom` store holds a draft key. Opens are read-only. Without `indexedDB.databases()` (Firefox
+  before 126) it probes `page.<id>.user.<uid>` for the page ids in the query cache, which can
+  create an empty journal shell in upstream's layout. Boot, `online` and manual passes scan
+  every journal; periodic passes use the registry plus the last scan. ⚠️ `draft-journals.ts`
+  mirrors upstream's journal layout (store names, draft keys, the `unsaved-page-update:*`
+  localStorage backups) and **must be re-checked whenever `page-draft-cache.ts` changes**.
+- **The push goes through a real `PageDraftCache`** on a **private socket**, wired exactly like
+  the editor's room (`resync-session.ts`: cache → `PageCollabSocket` → provider, `bindRoom`, the
+  `authenticated` / `disconnected` / `incoming` events), so drafts are removed only when the
+  server acknowledges them. Private because the editor's shared socket is refcounted by mounted
+  editors and v4's `attach()` throws when a socket already carries an authenticated provider for
+  the same document. Nothing is published on a read-only scope, and no awareness is sent.
+- **Verdicts** (`resync-page.ts`): `synced` (handshake seen, session settled, nothing pending and
+  the journal empty); `blocked` — the server said so: read-only scope, `SyncStatus(0)`, or an
+  authentication failure with a token `isCollabTokenExpired()` says is valid; never discards, and
+  on `SyncStatus(0)` the session also calls `cache.disconnected()` so no later ack can confirm
+  the refused packet; `retry` (no token, no handshake, connection lost, no ack, session or
+  storage failure); `held` (the remaining drafts belong to a live tab, which holds them through
+  `PageDraftCache`'s per-owner Web Locks and pushes them itself); `aborted`.
+- **Three exclusions.** Serial within a tab; one tab per browser via
+  `navigator.locks.request(…, { ifAvailable: true })`; and never the page on screen
+  (`open-page-registry.ts`, checked before each page and on every poll). A page opened mid-push
+  aborts the session, and the open editor's cache is then asked to adopt the drafts the session
+  held (`resumeOpenPageDrafts`, registered by `registerOpenPageDrafts` from the refused-edits
+  wrapper), since `PageDraftCache` adopts another owner's drafts only on authentication.
+- **The collab token** comes from `fetchCollabToken(userId)`, which accepts only a token whose
+  `sub` is that user (cached or fresh) and stores a fresh one under `["collab-token",
+  workspaceId, userId]`, the key `useCollabToken` uses.
+- **A pass stops between pages** if the manager stopped, the switch turned off, ownership is no
+  longer ours or the settled user changed; and it requires the owner stamp in the registry to
+  match the current user before reading any journal.
+- **The dirty-pages registry** (`dirty-pages.ts`) now holds only what the journals cannot:
+  **blocked marks** (with reason and a link built from metadata captured at record time, so the
+  blocked list survives query-cache eviction; `journal: true` entries are pruned once the journal
+  holds no drafts), the owner stamp, and **legacy v0.97 entries**. A legacy entry is migrated by
+  reading the old `page.<id>` y-indexeddb database (never created: a creating open is aborted and
+  the database deleted) and applying it to the session's `PageDraftCache` as a local edit, which
+  is then pushed like any draft. It is cleared only once the legacy document is confirmed missing
+  or empty, or pushed.
+- **Blocked entries are never discarded**, and the UI is a persistent affordance in the
+  indicator's review modal rather than a toast.
+- **The switch gates everything.** With it off the manager is never created — no timers, no
+  `online` listener — and the switch is reactive.
 
-- **The origin filter is not optional** (`dirty-tracking.ts`). `y-indexeddb@9.0.12` replays a
-  stored document with the `IndexeddbPersistence` **as the transaction origin**
-  (`Y.transact(doc, …, idbPersistence, false)`), and `@hocuspocus/provider` applies server
-  updates with the provider as origin (unchanged in 4.5.0). The editor's `IndexeddbPersistence` is
-  created inside upstream's effect and never handed over, so it is excluded by class
-  (`instanceof`). Without excluding both, merely *opening* a page offline
-  would mark it dirty — and every page the user only read offline would be queued for a
-  background push and, if locked, reported to them as blocked. The rule is stated as an
-  exclusion, not as a match on `ySyncPluginKey`, because a missed edit is lost work while a
-  spurious record costs one redundant sync.
-- **`resync-session.ts` uses a private socket per session, deliberately not the editor's shared
-  one** (`collab-socket.ts`): that socket is refcounted by editors and closed 5 s after the last
-  one, tearing a session down would hit the user's own connection, and v4's `attach()` throws
-  when a socket already holds an authenticated provider for the same document name — exactly when
-  the user navigates into the page being pushed, before the next poll sees the claim.
-  Construction is `Y.Doc` → `IndexeddbPersistence` → socket → provider → `attach()`; teardown is
-  socket, provider, persistence, then `ydoc.destroy()`, which a loop that opens one document per
-  page per pass needs and the editor does not.
-- **`blocked` vs `retry` is the whole judgement**, and the discriminator is whether a handshake
-  was observed **on a connection that is still live and synced at the deadline** (issue #35 —
-  an earlier version latched the handshake alone, so a socket that died mid-push was reported
-  as "the server refused"). `provider.synced` is set when the **server sends SyncStep2**
-  (`applySyncMessage`), so it becomes true even on a read-only connection; `unsyncedChanges` is
-  seeded to exactly 1 by `startSync()` (`resetUnsyncedChanges` *assigns*, discarding anything
-  counted while the socket was still opening) and decremented only by `SyncStatus(true)` — there
-  is no `false` branch (see the phase-2 notes above). So: handshake seen + counter drained =
-  pushed; connection live and synced at the deadline + counter pinned = **the server refused**
-  (locked/trashed/read-only) → `blocked`, kept and surfaced; no handshake = unreachable →
-  `retry` (`no-handshake`), entry untouched, backoff; handshake seen but the socket down (or
-  not re-synced) at the deadline = a flaky link → `retry` (`connection-lost`), same treatment.
-  The in-editor warning (`unsynced-changes.ts`) never had this defect: its rule 1 resets the
-  pending clock whenever live sync is lost, so it only judges a connection that is answering.
-  A dead network must never be reported to the user as "this page could not sync", and a locked
-  page must never be retried in silence forever. Authentication failure with a token
-  `isCollabTokenExpired()` says is still valid is the other `blocked` reason: the page was
-  hard-deleted, or access to it was revoked.
-- **The offline edits ride the handshake.** The client answers the server's SyncStep1 with a
-  SyncStep2 containing everything the server lacks — the same mechanism that pushes them today
-  when the page is re-opened. Nothing in phase 3 constructs, replays or discards a Yjs update.
-- **Three exclusions, three mechanisms.** Serial within a tab (the loop awaits each page); one
-  tab per browser via `navigator.locks.request(…, { ifAvailable: true })` — `ifAvailable` so a
-  second tab *declines* rather than queueing a duplicate pass; and never the page on screen, via
-  `open-page-registry.ts`, checked before each page **and on every poll**, because the user can
-  navigate into a page mid-push. The editor's claim is unconditional and always wins.
-- **Blocked entries are never discarded**, and the UI is a *persistent* affordance rather than a
-  toast: the work exists only on this device and nothing else in the product will ever mention
-  it. The link is built from metadata captured at record time (`dirty-page-link.ts`) so it
-  survives query-cache eviction; the resolver is *installed* by `use-offline-resync.ts` rather
-  than imported, so the editor hook never drags `main.tsx` into its unit tests.
-- **The switch still gates everything.** With `docmost.offline-editing` off the manager is never
-  created — no timers, no `online` listener, no database — and the switch is reactive, so
-  turning it on starts the loop without a reload.
-- **Both new stores are cleared by `clearOfflineData()` on logout.** The registry is an index;
-  the edits it indexes are the `page.*` databases the same call already deletes.
+Deviations from #20, deliberate: the retry schedule is `5 s → 15 s → 60 s → 3 min → 10 min`, and
+blocked entries are retried on *trigger* passes (boot, online, manual) but skipped by the periodic
+timer, which would otherwise burn a 30 s timeout per locked page on every tick.
 
-Deviations from #20, deliberate: the retry schedule is `5 s → 15 s → 60 s → 3 min → 10 min`
-rather than "~60 s with backoff" (a flapping reconnect is worth recovering from in five seconds;
-a device that has failed five passes is not about to succeed on the sixth), and blocked entries
-are retried on *trigger* passes (reconnect, boot, manual) but skipped by the periodic timer,
-which would otherwise burn a 30 s timeout per locked page on every tick forever.
+Known limitations:
+- Legacy edits can merge late into pages that moved on since; a user who already retyped them
+  gets duplicates.
+- Re-running a legacy migration while a live tab holds the first migration's draft can store a
+  duplicate draft record (storage only).
+- Another tab's editor that authenticated while a session held the draft locks adopts those
+  drafts only on its next authentication.
+- The push skips upstream's client-side page-verification gate (`usePageEditMode`). Harmless
+  while `PAGE_VERIFICATION` is not enabled; if it ever is, a background push would silently
+  invalidate verified pages.
+- A page whose lock is lifted while the tab sits idle is not re-attempted until the next
+  trigger pass; titles are REST-only and not pushed.
 
-Known limitations: a page whose lock is lifted while the tab sits idle is not re-attempted until
-the next reconnect, boot or review; and the manager pushes Yjs content only — a title edited
-offline is still lost, since titles are REST-only (#19's note stands). An outbox for titles
-remains out of scope. #21's attachment outbox is now plugged into this same manager — see the
-next section.
+### Attachment upload outbox (issue #21) — media offline; Excalidraw unported
 
-### Attachment upload outbox (issue #21) — Excalidraw & media offline
+Phase 4, **opt-in behind the same `docmost.offline-editing` switch**. Attachments never touch the
+CRDT: a pasted image is a REST upload the node then references. So offline attachment work is an
+*outbox*: `upload-outbox.ts`, its own IndexedDB database (`docmost-offline-outbox`), holding the
+blob plus enough to replay the upload and repair the document afterwards, keyed by **the
+attachment id the document points at**.
 
-Phase 4, **opt-in behind the same `docmost.offline-editing` switch and qualitatively riskier
-than phases 1–3** (the issue says so and it is true — read the LWW caveat first). Attachments
-never touch the CRDT: an Excalidraw drawing is one SVG uploaded over REST, a pasted image is a
-REST upload the node then references. So offline attachment work is an *outbox*:
-`upload-outbox.ts`, its own IndexedDB database (`docmost-offline-outbox`, same `NotFoundError`
-reasoning as the sync markers), holding the blob plus enough to replay the upload and repair the
-document afterwards, keyed by **the attachment id the document points at**.
+⚠️ **The Excalidraw half needs re-porting.** v0.98 removed in-place attachment overwrite:
+`uploadFile(file, uploadTarget, { type, previousAttachmentId, publishId })` publishes a **new
+diagram version** with a new attachment id (see **Diagram attachments**). The Excalidraw call
+sites were dropped in the rebase, so `saveExcalidrawOrQueue` (`offline-uploads.ts`) is called
+from no editor component: an offline Excalidraw save behaves as upstream. The function, its
+`attachment-repair.ts` repair and the `overwrite` replay mode are still in the tree, adapted only
+to compile against the new `uploadFile` signature. They are not correct for versions — an
+`overwrite` record left over from v0.97 replays as a new version the node does not point to, and
+is then deleted. The 2 failing tests in `offline-uploads.test.ts` assert the old
+`uploadFile(file, pageId)` signature and belong to this re-port.
 
-**⚠️ The Excalidraw last-writer-wins caveat, stated plainly.** A diagram is overwritten
-wholesale on save. Replaying an offline save is **last-writer-wins at the file level**: if
-someone else edited the same diagram while you were offline, your replay silently replaces their
-version. There is no merge and no client-side fix; it is inherent to a single-file diagram
-(same class of caveat as `update_page` replace in the MCP write surface). Acceptable for
-single-author pages, dangerous for shared ones — which is a large part of why the feature stays
-behind the default-off switch.
+**What works: media paste/drop.** `handlePaste` / `handleFileDrop` (`editor-paste-handler.tsx`,
+one import from the `offline-uploads.ts` barrel) call `queueMediaFilesOffline` at the top of
+their file branches, **only for page upload targets** (templates have no offline path). It
+answers `false` — do the upstream thing — in every non-queueing session; otherwise it enqueues
+each file and inserts a pending node. The attr shapes for the node types live in one module
+(`pending-media.ts`), transcribed from the upstream upload pipeline.
 
-**The pending-URL trick is the whole design.** A queued upload's node carries
-`src = /api/files/<id>/<fileName>` — a *real-shaped* attachment URL whose id is a
-client-generated placeholder UUID for new files (`mode: "create"`), or the real id for an
-existing Excalidraw diagram (`mode: "overwrite"`). The service worker's existing `api-file`
-route consults the outbox **before the network** (`sw/outbox-serving.ts`) and answers those URLs
-from the queued blob. That one decision buys, with **zero changes to any upstream node view**:
-rendering offline; rendering *after reload* (the issue's "re-derive from the outbox blob after
-reload" — an object URL dies with the document, the outbox record does not); rendering online
-before the replay lands (the server would 404); and — for an existing diagram with a queued
-overwrite — **reopen-safety**: `handleOpen` fetches the node's `src`, the worker serves the
-queued blob, so the user edits their latest save instead of clobbering it with edits to the
-stale server copy. Cost, stated plainly: with no service worker (dev server) a pending node is a
-broken image until replay. Real attachments pay one keyed IndexedDB miss per fetch; outbox
-responses are never HTTP- or SW-cached, so a deleted record ends the URL.
+**The pending-URL trick.** A queued upload's node carries `src = /api/files/<id>/<fileName>`, a
+*real-shaped* attachment URL whose id is a client-generated placeholder UUID. The service
+worker's `api-file` route consults the outbox **before the network** (`sw/outbox-serving.ts`) and
+answers those URLs from the queued blob (`x-docmost-sw-outbox: 1`), so a pending node renders
+offline, after reload, and online before the replay lands, with no change to any upstream node
+view. Cost: with no service worker (dev server) a pending node is a broken image until replay.
 
-**Call sites, kept to one import each** (`offline-uploads.ts` is the barrel, like
-`offline-editing.ts`): both Excalidraw components route their save through
-`saveExcalidrawOrQueue` — online it *is* the upstream `uploadFile` + attrs pair, and it also
-repairs the two queue states it can meet (a placeholder id must never reach the server, so that
-save uploads fresh and deletes the superseded record; a queued overwrite is deleted after a
-direct save of strictly newer content — replaced, not discarded; **a direct save the server
-refuses rethrows and keeps the queued record** — pinned by test). Offline it enqueues; for an
-existing diagram the node keeps its id and path but gets a **fresh `?t=` cache-buster** (review
-gap #3): the img node view re-assigns `el.src` on change, so the in-page preview re-fetches
-through the SW — which matches outbox records by attachment id, never by query string — and
-shows the new drawing immediately instead of after a reload. The attr write is an ordinary
-offline document edit and syncs with everything else on reconnect.
-`handlePaste`/`handleFileDrop` call `queueMediaFilesOffline` at the top of their file branches;
-it answers `false` — do the upstream thing — in every non-queueing session. A **transport**
-failure during an apparently-online save reroutes into the queue (the reachability verdict lags
-the first dropped request of an outage); a server *answer* is always rethrown — converting "the
-server said no" into "it will upload later" would be lying. The attr shapes for all five node
-types live in exactly one module (`pending-media.ts`), transcribed from the upstream upload
-pipeline, and rewrites are **merges** over current attrs so width/align survive.
+**Replay rides the #20 manager** (`upload-replay.ts`, after the page loop): same lock, triggers,
+backoff and ownership gates, and the same blocked-on-trigger / skip-on-periodic rule. No
+open-page exclusion — an upload is REST and touches no provider. 403/404 → `no-access`, other 4xx
+→ `rejected` (both kept and listed in the review modal **with a Download affordance**, because
+the blob is the only copy); transport/5xx → retry; 401 → retry (the session-expiry path
+preserves the outbox). Each record is re-read at upload time, and `markUploadUploaded`'s `asOf`
+check keeps a blob re-queued mid-upload pending. The queue is published on an offline boot too,
+so a reload while offline still shows "N uploads waiting for connection".
 
-**Replay rides the #20 manager** (`upload-replay.ts`, called from `runResyncPass` after the page
-loop): same lock, same triggers, same backoff, same two ownership gates, same
-blocked-on-trigger/skip-on-periodic rule. Unlike pages there is **no open-page exclusion** — an
-upload is REST and touches no provider; replaying while the user is on the page is strictly
-better. Blocked vs retry is HTTP-simple: 403/404 → `no-access`, other 4xx → `rejected` (both
-kept and surfaced in the same pill/modal as blocked pages, **with a Download affordance**,
-because the blob is the only copy anywhere); transport/5xx → retry; 401 → retry, because the
-axios interceptor is already running session expiry, which preserves the outbox. A re-save
-racing an in-flight upload is caught by `markUploadUploaded`'s `asOf` check — the newer blob
-stays pending and replays next pass.
-**A TRASHED page is not a refusal, measured rather than assumed** (#42 verification): the
-server's `POST /files/upload` looks the page up with `pageRepo.findById`, which does not filter
-`deletedAt`, and `validateCanEdit` checks membership, restrictions and the fork's lock — not
-trash. So a queued overwrite replayed against a page another account trashed **uploads
-successfully (200)**, settles, and is deleted; the pill's pending count dropping with no
-blocked entry is a *completed* upload, and the bytes are on the trashed page — restore it from
-trash and the offline drawing is there. Verified in a real browser three ways, including with
-the Excalidraw modal open across the reconnect. The blocked path is for genuine refusals —
-locked page and revoked access answer 403, a permanently-deleted page 404 — and was verified
-end to end the same way: record marked `no-access`, kept, listed in the review modal with a
-working Download, zero uncaught errors. The review-modal render path is pinned by
-`resync-indicator.test.tsx` against the exact record shapes a pass produces (`blocked` set,
-`link` absent, `lastPass` without `uploadedFiles`).
-**The queue is published on boot, not only after passes** (review gap #4): a
-reload-while-offline used to show no "N uploads waiting" pill and no blocked list over a
-populated outbox, because enqueue-time publishing died with the previous document and the only
-other publisher — the replay pass — is exactly what cannot run offline. `runResyncPass`'s
-offline early-return now publishes both (after the ownership gate, so a stranger's counts are
-never shown), and the switch turning on reaches the same path through the manager's boot pass.
-**Two uncaught-error sources found by the same verification pass, both fixed:**
-`useCollabToken`'s retry callback (`auth-query.tsx`) read `error.response.status` unguarded,
-and `error.response` is undefined for every transport failure — an uncaught
-`TypeError … (reading 'status') at retry` on the offline/reconnect boundary (reproduced
-byte-for-byte in a real browser; the throw also broke that query's own retry loop). Now
-optional-chained via the exported, tested `collabTokenRetry`. And `excalidraw-menu.tsx`'s
-`handleOpen` opened the modal from its `finally` even when the scene fetch failed (the caught
-error printing as "TypeError: Failed to fetch" from that chunk) — handing the user an **empty
-editable canvas over an existing diagram**, whose next save or 60 s autosave would overwrite
-the real content, queued blob included, with a blank scene. A failed load now refuses to open
-and says so (`notifyDiagramLoadFailed`, kept in the `offline-uploads` barrel so the menu keeps
-its single offline import).
+**Rewrites are deferred, never done in an ephemeral provider.** A successful `create` upload
+rewrites the node attrs through the page's **live editor** (`pageEditorAtom`, published
+upstream); if the page is not open, the record stays `uploaded` (the worker keeps rendering it)
+and `pending-node-rewrite.ts` settles it on the next page open in this tab. Until then **other
+clients see the placeholder URL as a broken attachment**.
 
-**Rewrites are deferral, never ephemeral providers** — the issue's stated preference, and the
-fork's pin makes it non-negotiable: nothing here constructs a provider session or transforms a
-ydoc outside the editor. A successful `create` upload rewrites the node attrs through the page's
-**live editor**, reached via `pageEditorAtom` (which `page-editor.tsx` already publishes
-upstream — zero new lines there); if the page is not open, the record stays `uploaded` (SW keeps
-rendering it) and `pending-node-rewrite.ts`'s watcher settles it on the next page open in this
-tab. A false "the node is gone" would delete the only renderer of the placeholder URL, so that
-verdict requires the open-page claim, the editor instance's own `storage.pageId`, and a document
-past its initial-empty state (a just-mounted editor holds one empty paragraph until y-indexeddb
-replays — "empty" must read as *not loaded yet*). `overwrite` records are deleted after upload
-even unrewritten: the node already points at the real id, only the `?t=` cache-buster is stale,
-and keeping the record would pin the SW to the local blob forever on a page never reopened here.
-**Every overwrite settlement also purges the SW files cache for that attachment id**
-(`purgeCachedAttachment`, matching by the same `outboxCandidateIdFromPath` rule the worker
-uses): the cache can hold the diagram's *pre-save* bytes under the very URL the node carries,
-and with the record gone an offline reopen would otherwise be handed that stale scene as an
-**editable base**, whose next queued save silently overwrites the user's own newer server
-version. "Broken image until reconnect" is the accepted cost; a stale editable base is not.
-Consequence of deferral, stated plainly: until the uploading device reopens the page, **other
-clients see the placeholder URL as a broken attachment** (their SW has no such record). The
-replay pushes promptly on reconnect, so the window is normally the same as the page resync's.
-The replay also **re-reads each record at upload time** rather than trusting the pass-start
-snapshot: a record deleted mid-pass (the user saved the same diagram directly online) is
-skipped, and a record re-saved mid-pass uploads its fresh blob — replaying a stale snapshot of
-an overwrite could otherwise land *older* bytes as the server's latest.
-
-**Session expiry preserves the outbox under the provable-ownership rules** — the same deliberate
-narrowing as #18's, extended: a queued blob can be the only copy of a drawing, so the 401 path
-preserves the outbox whenever it holds records (or cannot be read — "I cannot tell" preserves,
-never erases) *and* the owner hint + stamp succeed; with no provable owner it is erased with
-everything else, work included. Four things the dirty-registry logic alone would get wrong, all
-pinned by tests: the outbox is consulted **independently** (an Excalidraw re-save queues an
-upload without ever touching the ydoc, so "no dirty pages" ≠ "no pending work"); preserving
-only the outbox still counts as "preserving something" so the owner hint survives; the
-**dirty-page store is preserved whenever anything is** — including outbox-only work — because
-the owner stamp lives *inside* it under a reserved key, and clearing it would stamp the owner
-and then destroy the stamp one call later, leaving preserved blobs unattributable (an
-empty-but-stamped registry is harmless; every listing filters the reserved key out; there is an
-end-to-end test wiring the real store to prove the stamp survives); and **reconcile's unstamped
-branch consults the outbox as well as the dirty registry** — an unstamped disk whose outbox
-holds records is erased exactly like one with dirty pages, since a foreign blob left behind
-would otherwise replay under the next user's cookie or be offered to them as a Download from
-the blocked list. A genuinely fresh browser — both stores empty — still reads as clean and
-never pays. Explicit logout still erases everything, unconditionally. The login-page notice
-carries a **queued-uploads count** alongside its page list (review gap #5): outbox-only
-preservation used to write a notice naming zero pages, which the reader took for "nothing
-preserved" and rendered nothing — precisely for the work whose only copy is the queued blob.
-An unreadable outbox is still preserved but counted as `uploads: 0`, because the notice must
-never claim uploads that may not exist. The replay itself sits
-behind `offlineDataIsOurs()` twice (cached verdict + the stamp beside the records). **Known
-gap, deliberate**: the service worker cannot know who is signed in, so until sign-in reconcile
-erases a foreign outbox it would serve a previous user's blob to a session that requests its
-placeholder URL — reaching one requires knowing that UUID, and rules 1/3 of the ownership
-scheme bound the window exactly as they do for `page.*` documents.
+**Session expiry preserves the outbox** under the provable-ownership rules of #18, and reconcile's
+unstamped branch consults it as well as the registry.
 
 **Excalidraw fonts are self-hosted** (`build/excalidraw-assets-plugin.ts` +
-`excalidraw-assets.ts`): `window.EXCALIDRAW_ASSET_PATH` was never set, so fonts came from a CDN
-and the offline modal fell back to system fonts. The build copies the installed package's
-`dist/prod/fonts` into `dist/excalidraw/**` (build-time copy — no binaries in the repo; resolved
-from the package *main entry*, since its `exports` map hides `package.json`) and `register.ts`
-sets the global — zero upstream-file changes; the dev server falls through to the CDN exactly as
-before. Precache interplay, measured: Latin families (25 files, ~0.5 MB) are `optional` warm-up
-entries; the **12 MB Xiaolai CJK family stays out of the manifest entirely** and is
-runtime-CacheFirst via a new `/excalidraw/` asset route (users who draw CJK get the subsets
-cached on first use); `classifyExcalidrawAsset` keeps every font out of required `core`, whose
-small size gates worker activation. Post-#21 the manifest measured **35 core / 81 optional**; on
-the v0.97.0 base it measures **127 core (3.15 MB) / 130 optional (11.71 MB)** — upstream splits
-icons into per-icon chunks, so core has more files but fewer bytes. Every earlier count in this
-file is historic. Upstream's `lazyWithPrefetch` now warms lazy chunks after boot by itself; the
-D2 view stays on plain `lazy` so its 8 MB WASM is not prefetched.
+`excalidraw-assets.ts`): the build copies the package's fonts into `dist/excalidraw/**` and
+`register.ts` sets `window.EXCALIDRAW_ASSET_PATH`. Latin families are `optional` precache entries;
+the large Xiaolai CJK family stays out of the manifest and is runtime-CacheFirst via the
+`/excalidraw/` route.
 
 **Durable storage** (`durable-storage.ts`): `navigator.storage.persist()` is requested when the
-switch is turned on and on every boot with it on — and **never with it off, a gate enforced
-inside the module** because Firefox answers `persist()` with a user-facing permission prompt
-that a user who never opted in must never see. The verdict is advisory: logged, a one-line note
-in the preference UI on denial, no behaviour change. It protects only against *automatic
-eviction under storage pressure* — clearing site data, private windows and cookie-clearing
-policies still erase everything, and nothing can prevent that.
+switch is turned on and on every boot with it on — **never with it off**, because Firefox answers
+with a permission prompt. Advisory only; it protects against eviction under storage pressure, not
+against clearing site data.
 
-Known limitations, documented rather than hidden: page **titles** remain REST-only and offline
-title edits are still lost (#19's note stands); draw.io is an external iframe and permanently
-out of scope offline; a blocked upload whose cause is fixed server-side is retried on trigger
-passes only, like blocked pages; an `uploaded` create-record whose page is never reopened in
-this tab keeps its blob on disk indefinitely (logout clears it); pending media inserted
-offline renders no per-node badge — the queued state is announced once via notification and
-surfaced in the standing pill ("N uploads waiting for connection" offline, and the blocked
-list), a deliberate trade against patching four upstream node views; **a queued VIDEO does not
-preview while pending** — browsers fetch `<video>` with a `Range` header, and Range requests
-are passed through untouched (a pre-existing, load-bearing SW invariant: a cached full body
-answered to a Range request, or a cached 206, corrupts playback), so the placeholder URL goes
-to the network and fails until the upload replays; the blob itself is safe and uploads like
-everything else; and **cutting a pending node and pasting it on a different page** leaves the
-record's `pageId` pointing at the original page, so when *that* page next opens the watcher
-reads "node gone" and deletes the record — the pasted copy's placeholder URL stops rendering,
-while the bytes survive server-side (after replay) as an attachment of the original page.
+Known limitations: a queued **video** does not preview while pending (browsers fetch `<video>`
+with `Range`, which the worker never intercepts); an `uploaded` create-record whose page is never
+reopened in this tab keeps its blob until logout; no per-node "pending" badge; and cutting a
+pending node and pasting it on another page leaves the record's `pageId` on the original page, so
+reopening that page reads "node gone" and deletes the record.
 
-**Upload outbox repro** (add to the offline-editing repro; switch on, page previously synced):
+**Upload outbox repro** (switch on, page previously synced):
 
-1. Offline, open an existing Excalidraw diagram, draw, **Save & Exit** — the modal closes, a
-   blue "saved on this device" notification appears, and the in-page preview shows the *new*
-   drawing (served by the worker). Reopen the modal offline: it loads the new drawing, not the
-   stale server copy.
-2. Offline, paste an image and drag-drop a PDF: both render immediately and survive a reload
-   while still offline. DevTools → Network shows the `/api/files/<uuid>/...` requests answered
-   by the service worker (`x-docmost-sw-outbox: 1`). A dropped **video** queues but does not
-   preview while pending (Range requests bypass the worker — see the limitations above); it
-   must still upload and resolve on reconnect like the others.
-3. Reconnect: `[docmost] offline uploads: … queued upload(s) to push` in the console, the toast
-   counts files, and the nodes now point at real attachment ids (`select id, file_name from
-   attachments order by created_at desc` grows). The Excalidraw attachment keeps its id.
-4. Lock the page (or permanently delete it) from another account before reconnecting: the pill
-   shows "N items could not sync — review", the review modal lists the file with a working
-   **Download**, and nothing is discarded. Merely **trashing** the page is NOT this case: the
-   server accepts uploads to trashed pages (see the replay notes above), so the queued upload
-   lands, the record settles, and restoring the page from trash shows the offline drawing.
-5. Reload while still offline: the "N uploads waiting for connection" pill reappears from the
-   boot publish (gap #4) — a populated outbox must never be invisible.
-6. Log out while offline with a queued upload: the app must reach the login page (never wedge
-   on a stuck error screen), and all offline stores are erased — the explicit logout wins even
-   with no network (BUG 2). The server-side session survives until expiry; that residue is
-   documented above.
-7. Switch off ⇒ all of it is inert: offline Excalidraw save fails with the modal left open and
-   paste does nothing, exactly as upstream.
+1. Offline, paste an image and drag-drop a PDF: both render immediately and survive a reload
+   while still offline; Network shows `/api/files/<uuid>/...` answered with
+   `x-docmost-sw-outbox: 1`. Reload: the "N uploads waiting for connection" pill reappears.
+2. Reconnect: `[docmost] offline uploads: … queued upload(s) to push` in the console, and the
+   nodes now point at real attachment ids.
+3. Lock the page (or permanently delete it) from another account before reconnecting: the review
+   modal lists the file with a working **Download**, and nothing is discarded.
+4. Log out while offline with a queued upload: the app reaches the login page and every offline
+   store is erased.
+5. Switch off ⇒ paste offline does nothing, exactly as upstream.
 
 ### Detecting offline (`reachability.ts`) — ⚠️ `navigator.onLine` is not it
 
@@ -935,12 +711,12 @@ WebSocket still stays read-only. And an idle tab now sends one ~200-byte unauthe
 unlogged request every 30 s — deliberately unconditional, like phases 1a/1b, because the verdict
 drives the offline pill and React Query's pausing as well as the editing gate.
 
-Known limitation: after a **long** outage (~35 s measured) a live edit typed in the first seconds
-after the server returns can take up to ~30 s to reach it. The tokenless editor provider cannot
-authenticate; the authenticated one exists only once the `collab-token` query resumes, which is
-paused until the verdict flips, and the idle probe has backed off meanwhile. The offline edits
-themselves flush within seconds (4–5 s measured) and nothing is lost (they are in IndexedDB);
-short outages measured ~0.4–5 s. This is the reachability design (#40), not a regression.
+Known limitation (measured on v0.97.0): after a **long** outage (~35 s) a live edit typed in the
+first seconds after the server returns can take up to ~30 s to reach it. The tokenless editor
+provider cannot authenticate; the authenticated one exists only once the `collab-token` query
+resumes, which is paused until the verdict flips, and the idle probe has backed off meanwhile.
+Nothing is lost (the edits are in the draft journal). See also the stale-Close stall under
+**Offline editing**.
 
 **The one deployment shape to keep in mind**, stated rather than hidden: a reverse proxy that
 forwards `/api/*` but **black-holes** `/api/health/live` specifically — no response at all, not
@@ -1064,47 +840,6 @@ These are all pre-existing Docmost semantics, kept as-is on purpose:
   user's `space_members` rows but never touches `spaces`, so the space survives with zero members:
   unreachable by everyone and undeletable through any route. Pre-existing for any space, but
   personal spaces make it routine — fix it deliberately, not as a side effect of this feature.
-
-## Comment resolution (`core/comment`)
-
-Marks a comment thread resolved (and re-opens it). Like personal spaces, **almost all of it
-already ships natively in the upstream base (since `v0.95.0`)** — only the endpoint the client posts to was
-EE-only:
-
-- schema: `comments.resolved_at` + `resolved_by_id` (`20250725T052004-add-new-comments-columns.ts`);
-- `CommentRepo.withResolvedBy`, joined by every read path (`includeResolvedBy: true`);
-- `collaboration.handler.ts`'s `resolveCommentMark` yjs event, which flips the inline mark's
-  `resolved` attribute — defined natively and, before this, **called by nothing**;
-- `setCommentResolved` and the resolved mark styling in `packages/editor-ext`;
-- the `commentResolved` websocket event, already handled in `use-query-subscription.ts`;
-- the whole client: `apps/client/src/ee/comment/` (mutation + button), the Active/Resolved tabs in
-  `comment-list-with-tabs.tsx`, and `AuditEvent.COMMENT_RESOLVED` / `COMMENT_REOPENED`.
-
-So the delta is `POST /comments/resolve` (controller + `CommentService.resolve`), the DTO, and the
-flag. **It does not touch the collaboration/persistence path**; it only *calls* the existing
-gateway event, exactly as `CommentService.create` already does for `setCommentMark`.
-
-- **Authorization is `PageAccessService.validateCanComment`** — the same gate as create/update/
-  delete, which folds in space membership, page-level restrictions, the fork's page lock and the
-  viewer-comments toggle. Resolving is not restricted to the thread's author or a space admin:
-  the client gates the control on `canComment` alone, and "anyone in the discussion can close it"
-  is what the UI promises. A comment on a **trashed** page is not resolvable (matching `create`,
-  which is the closest analogue; `update`/`delete` do not check `deletedAt` and are left alone).
-- **Only a thread root is resolvable.** The client offers the control only for
-  `!comment.parentCommentId`, and the Resolved tab groups by root comment, so the server refuses a
-  reply with `BadRequestException` rather than storing a state nothing renders.
-- **The `pageId` the client posts is ignored.** The global `ValidationPipe` runs with
-  `whitelist: true`, so it is stripped from the DTO; the page is resolved from the comment row.
-- **The mark update is best effort.** `handleYjsEvent` is a silent no-op when
-  `COLLAB_DISABLE_REDIS=true` (the same trap documented under **MCP write surface**), and the
-  resolving client updates its own document through `editor.commands.setCommentResolved` either
-  way. The resolved state is the row; the mark is the highlight. A collab failure is logged and
-  the request still succeeds — unlike `McpService.updatePage`, which refuses, because there the
-  ydoc *is* the content being written.
-
-Tests live in `comment-resolve.spec.ts`, a new file: upstream's `comment.service.spec.ts` is a
-never-wired scaffold (`providers: [CommentService]` with no dependencies) that fails on this base
-like a dozen of its siblings, and is deliberately left untouched.
 
 ## Native OIDC sign-in (`core/oidc`)
 
@@ -1254,17 +989,30 @@ git tag fork-v<new-base>-1 && git push origin fork-v<new-base>-1   # → CI publ
 
 Keep a backup branch before rebasing: `git branch backup/main-pre-<date> main`.
 
+What the v0.98.1 rebase taught:
+- **`page-editor.tsx` and the offline layer may need a redesign, not a merge.** v0.98 replaced
+  y-indexeddb with `PageDraftCache`, which made the fork's sync markers, content check, dirty
+  tracking and dropped-write warning redundant and broke background sync's model outright. Read
+  upstream's diff of `page-editor.tsx`, `hooks/use-page-ydoc.ts`, `hooks/page-draft-cache.ts`
+  and `collab-socket.ts` before resolving anything there; then re-check `draft-journals.ts`.
+- Expect the same for any fork code that wraps an upstream API it does not own (the Excalidraw
+  outbox against `uploadFile` and diagram versions, D2 against the code-block view). Drop fork
+  commits upstream has superseded (comment resolution, the title-editor fix) rather than keeping
+  them alive.
+- **Check for committed conflict markers** (`git grep -n '^<<<<<<<\|^>>>>>>>'`). A marker in a
+  `.ts` file is a TS1185 syntax error, and `tsc` then stops before type-checking anything, so a
+  "clean" typecheck can be false.
+- **Lockfile:** during the rebase, take `pnpm-lock.yaml` from the replanted parent at every stop
+  (below), and regenerate once at the end against the final `package.json` files.
+
 ## Lockfile (pnpm) — read before regenerating
 
-- Package manager is **pinned to `pnpm@11.28.2`** (`package.json` → `packageManager`, upstream's
-  since v0.97.0). The Dockerfile is upstream's (`node:26-slim`, that exact pnpm, a prod install
-  filtered with `--filter '!./apps/client'`) plus the fork's `BUILD_ID` arg.
-- pnpm settings live in **`pnpm-workspace.yaml`** (pnpm 11 ignores the `package.json` `pnpm`
-  field) and are **load-bearing**: `overrides`, `patchedDependencies` (`scimmy`, plus the fork's
-  `vim-prosemirror` and `@hocuspocus/provider` patches), `minimumReleaseAge: 4320` (new versions
-  must be 3 days old) and `allowBuilds`. Take upstream's set and re-add the fork's entries (the
-  two patches, the two MCP SDK overrides). Upstream dropped its `y-prosemirror` override in
-  v0.97.0; the fork did not re-add it.
+- Package manager is **pinned to `pnpm@12.21.0`** (`package.json` → `packageManager`, upstream's).
+- pnpm settings live in **`pnpm-workspace.yaml`** (pnpm ≥ 11 ignores the `package.json` `pnpm`
+  field) and are **load-bearing**: `overrides`, `patchedDependencies`, `minimumReleaseAge: 4320`
+  (new versions must be 3 days old) and `allowBuilds`. Take upstream's set and re-add the fork's
+  entries: the `vim-prosemirror@0.2.0` and `@hocuspocus/provider@4.9.0` patches and the two MCP SDK
+  overrides (`express-rate-limit`, `ip-address`).
 - To resolve a rebase lockfile conflict: reset the file to the already-replanted parent, then
   regenerate — this keeps every earlier resolution and adds only that commit's deps:
   ```bash
@@ -1272,8 +1020,21 @@ Keep a backup branch before rebasing: `git branch backup/main-pre-<date> main`.
   pnpm install --lockfile-only
   git add pnpm-lock.yaml && git rebase --continue
   ```
-- Sanity check: `pnpm install --frozen-lockfile` must print "Lockfile is up to date".
-  `npx pnpm@10.4.0 …` no longer works (it tries to switch to the `packageManager` version).
+- Sanity check: `pnpm install --frozen-lockfile` must print "Lockfile is up to date". Use the
+  pinned pnpm; an older `npx pnpm@…` tries to switch to the `packageManager` version.
+
+## Docker image
+
+v0.98.1 ships two Dockerfiles. **The fork builds `Dockerfile`** (`fork-image.yml` sets no
+`file:`, and `docker-compose.local.yml` names it): upstream's `node:26-slim` multi-stage build,
+pnpm only in the build stages, a runtime stage that keeps `curl` and `bash` but drops
+npm/npx/corepack, runs as `node` with `NODE_OPTIONS=--no-webstorage` and `CMD ["node",
+"dist/main"]`. The fork adds only `ARG BUILD_ID` / `ENV BUILD_ID` in the builder stage (the
+offline query-cache buster). Upstream's own release builds **`Dockerfile.hardened`** (the DHI
+base `dhi.io/node:26-debian13`, no shell, no curl, no package manager), which the fork does not
+build and which has no `BUILD_ID` arg. Either way there is no `pnpm`/`npx` in the runtime image;
+anything run in it is `node …`, and on the hardened image a healthcheck must be
+`node -e "fetch(…)"`.
 
 ## Private `ee/` submodule
 
@@ -1290,14 +1051,22 @@ gates on the module's absence. Consequences:
 pnpm --filter "@docmost/editor-ext" build          # build shared workspace pkg first
 ( cd apps/client && npx tsc --noEmit )              # expect 0 errors
 ( cd apps/server && npx tsc --noEmit -p tsconfig.json )   # expect 1: upstream's
-#   workspace.service.spec.ts(35,19) TS2554, present on plain v0.97.0
-( cd apps/client && npx vitest run )                # expect 0 failures
-( cd apps/server && npx jest )   # 16 suites / 15 tests fail on plain v0.97.0 too; compare lists
+#   workspace.service.spec.ts(35,19) TS2554, present on plain v0.98.1
+( cd apps/server && npx jest )   # plain v0.98.1 and the fork fail the identical set,
+#   38 suites / 14 tests, all upstream (e.g. undici 8 fails to load under Jest); compare lists
 
 # end-to-end: rebuild image + boot, then run the repro
 docker compose -f docker-compose.local.yml build docmost
 docker compose -f docker-compose.local.yml up -d    # app on http://localhost:3000
 ```
+
+**Client tests need Node ≥ 25**: v0.98's `vitest.config.ts` passes `--no-webstorage` to Node,
+which older Node rejects (`bad option`), so the suite hangs or fails on an older host. Run them
+under Node 26, the image's version — e.g. a `node:26` container with the repo mounted
+read-only, copied in without `node_modules`, then `pnpm install --frozen-lockfile`, build
+`@docmost/editor-ext`, `cd apps/client && npx vitest run`. Expected on this base: **2 failures**,
+both in `features/offline/offline-uploads.test.ts` (the old `uploadFile` signature; they belong
+to the pending Excalidraw outbox re-port).
 
 **Data-loss reproduction** (must NOT lose content): create two pages with distinct content
 (e.g. a D2 block and an Excalidraw diagram), switch rapidly back and forth many times, then
@@ -1310,7 +1079,7 @@ pages` should never show a populated page collapse to ~100–500 bytes with `tex
 ( cd apps/client && npx vite build )
 test -f apps/client/dist/sw.js                              # must be at the dist ROOT
 grep -c '\.html' apps/client/dist/sw.js                     # must print 0
-grep -oh '0\.97\.0+[A-Za-z0-9]*' apps/client/dist/assets/*.js | head -1
+grep -oh '0\.98\.1+[A-Za-z0-9]*' apps/client/dist/assets/*.js | head -1
 # ^ the query-cache buster: must carry a build id suffix (git SHA locally,
 #   BUILD_ID in CI, timestamp in arg-less Docker builds). A bare version here
 #   means the buster stopped rotating — the poisoned-store condition.
@@ -1319,7 +1088,8 @@ grep -oh '0\.97\.0+[A-Za-z0-9]*' apps/client/dist/assets/*.js | head -1
 Then, in a browser against the running container:
 1. Load the app, DevTools → Application → Service Workers: `sw.js` is activated and running.
    Cache Storage shows `docmost-offline-precache-<version>-<hash>` at the core count immediately
-   (127 on v0.97.0), growing to core + optional (257) as the best-effort warm-up finishes. No `.html` entry may ever appear.
+   (134 by the v0.98.1 build output), growing to core + optional (168) as the best-effort
+   warm-up finishes. No `.html` entry may ever appear.
 2. `curl -I http://localhost:3000/sw.js` → `content-type: application/javascript` (**not**
    `text/html`) and `cache-control: public, max-age=0` + `ETag`. A `text/html` here means
    `sw.js` was missing from `client/dist` when the server booted.
@@ -1334,16 +1104,16 @@ Then, in a browser against the running container:
    appears, "Reload" activates the waiting worker, and `docmost-offline-precache-*` caches from
    the previous build are gone afterwards. The tab must **not** reload on its own.
    Consequence for testing: after changing the image an open tab keeps the **old** client until
-   that prompt is accepted — accept it before any A/B or timing test (the F1 symptom under
-   **Offline editing** reproduced on a stale bundle and vanished on the new one).
+   that prompt is accepted — accept it before any A/B or timing test.
 
 Since #18 the offline diagram criterion can be checked by hand: open a page with a mermaid block
 and one with a D2 block while online, go offline, reload, and reopen them. Both previews must
 render with nothing fetched from the network. Re-do this if you change the precache
-classification.
+classification. On v0.98.1 expect mermaid to fail this for any diagram type not rendered online
+first (see the `pele` note under **Offline/PWA**).
 
-**Offline editing repro** (#19; run the data-loss reproduction above **twice**, once with the
-switch on and once off — the switch must make no difference to it):
+**Offline editing repro** (#19/#20; run the data-loss reproduction above **twice**, once with
+the switch on and once off — the switch must make no difference to it):
 
 1. Settings → Preferences → **Edit pages offline** → on. Open a page online and let it sync.
 2. Go offline (`docker stop` the app container is the faithful way; DevTools → Network → Offline
@@ -1354,19 +1124,16 @@ switch on and once off — the switch must make no difference to it):
 4. Meanwhile, from another account, edit the same page. Go back online: both sets of edits are
    present. `select octet_length(ydoc), length(text_content) from pages` must **grow**; a
    populated page collapsing to ~100–500 bytes with `text=0` is the regression.
-5. Lock the page from the other account while the first user edits it offline, then reconnect:
-   within ~15 s the orange "Your changes could not be saved to the server" banner appears and
-   the local document is untouched. Nothing may ever discard it.
-6. Open a page never visited before as the **first** page of an offline session: it must not be
+5. Lock the page from the other account while the first user edits it offline (no reload), then
+   reconnect: upstream rolls the edits back and a persistent red **"Changes not accepted"**
+   notification appears; **Download my version** saves the offline version as Markdown.
+6. Background sync: edit page C offline, navigate to page D, reconnect. C's edits reach the
+   server with no re-open (`[docmost] offline resync: … (online)`), over a private socket. Lock
+   a page before reconnecting instead and it appears in the indicator's "could not sync —
+   review" list; nothing is discarded.
+7. Open a page never visited before as the **first** page of an offline session: it must not be
    editable (it shows the "Error fetching page data" empty state).
-7. Switch off ⇒ everything above is inert: static read-only offline, no banners, editable title.
-
-Browser-verified on the v0.97.0 rebase (baseline): an offline edit survives a hard reload while
-the server is down (live editor, grey banner, title locked); reconnect pushes the edits; a locked
-page shows the orange banner and the server refuses the edit, local text untouched; a
-never-visited page opened first offline is not editable; background resync pushes page C while
-the user sits on page D, over its private socket; MCP over `/mcp` lists 12 tools with writes on,
-`update_page` append works, no key ⇒ 401.
+8. Switch off ⇒ static read-only offline, no grey banner, editable title, no background push.
 
 **Reachability repro** (the VPN case; DevTools' Offline toggle **cannot** reproduce it, because it
 also forces `navigator.onLine` to `false` — which is the failure mode's whole disguise):
@@ -1394,7 +1161,7 @@ pinning the immutable tag on the server:
 ```yaml
 services:
   docmost:
-    image: ghcr.io/dphi-space/docmost:fork-v0.97.0-1   # not `build:`
+    image: ghcr.io/dphi-space/docmost:fork-v0.98.1-1   # not `build:`
 ```
 
 Tag scheme: `fork-v<upstream-base>-<iteration>` (stays clear of upstream's `v*` tags so their
