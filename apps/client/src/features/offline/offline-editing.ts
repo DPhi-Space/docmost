@@ -13,3 +13,4 @@
 
 export { isCollabTokenExpired } from "./collab-auth";
 export { useMountCollabRoomOffline } from "./offline-edit-gate";
+export { useRefusedEditsNotice } from "./refused-edits";

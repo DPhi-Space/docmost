@@ -79,7 +79,7 @@ import { useParams, useSearchParams } from "react-router-dom";
 import { extractPageSlugId, platformModifierKey } from "@/lib";
 import { FIVE_MINUTES } from "@/lib/constants.ts";
 import { PageEditMode, type IUser } from "@/features/user/types/user.types.ts";
-import { isCollabTokenExpired, useMountCollabRoomOffline } from "@/features/offline/offline-editing";
+import { isCollabTokenExpired, useMountCollabRoomOffline, useRefusedEditsNotice } from "@/features/offline/offline-editing";
 import { searchSpotlight } from "@/features/search/constants.ts";
 import { useEditorScroll } from "./hooks/use-editor-scroll";
 import { usePageYdoc } from "./hooks/use-page-ydoc";
@@ -149,7 +149,7 @@ export default function PageEditor({
   const { editMode, isCheckingLock, isLocked } = usePageEditMode(pageId);
   const verifiedReadOnly = isLocked && editMode === PageEditMode.Read;
   const canReplayDrafts = editable && !roomDeniedWrite && !isCheckingLock && editMode === PageEditMode.Edit;
-  const localDoc = usePageYdoc(pageId, user?.id, onStorageError, canReplayDrafts, verifiedReadOnly);
+  const localDoc = useRefusedEditsNotice(usePageYdoc(pageId, user?.id, onStorageError, canReplayDrafts, verifiedReadOnly), pageId);
   const mountOffline = useMountCollabRoomOffline(pageId, localDoc?.hasCachedDocument, user?.id);
   const canMountEditor = Boolean((hasCollabToken || mountOffline) && user && localDoc);
   const showStatic =

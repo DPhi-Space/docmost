@@ -2634,5 +2634,10 @@
   "Rows without a value will get the new default. Rows that already have one won't change.": "Rows without a value will get the new default. Rows that already have one won't change.",
   "Change default": "Change default",
   "Sign in with SSO": "Sign in with SSO",
-  "SSO sign-in failed. Contact your administrator if this persists.": "SSO sign-in failed. Contact your administrator if this persists."
+  "SSO sign-in failed. Contact your administrator if this persists.": "SSO sign-in failed. Contact your administrator if this persists.",
+  "Changes not accepted": "Changes not accepted",
+  "Could not prepare the download of your version.": "Could not prepare the download of your version.",
+  "The server did not accept your recent changes to {{title}}. Download your version to keep a copy.": "The server did not accept your recent changes to {{title}}. Download your version to keep a copy.",
+  "this page": "this page",
+  "Download my version": "Download my version"
 }

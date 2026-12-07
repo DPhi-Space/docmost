@@ -6,11 +6,16 @@ import * as Y from "yjs";
 const h = vi.hoisted(() => ({
   mountOffline: false,
   room: vi.fn(),
+  notice: vi.fn(),
 }));
 
 vi.mock("@/features/offline/offline-editing", () => ({
   isCollabTokenExpired: () => false,
   useMountCollabRoomOffline: () => h.mountOffline,
+  useRefusedEditsNotice: (doc: object, pageId: string) => {
+    h.notice(doc, pageId);
+    return { ...doc, ydoc: wrappedYdoc };
+  },
 }));
 vi.mock("@hocuspocus/provider-react", () => ({
   HocuspocusProviderWebsocketComponent: ({ children }: { children: unknown }) =>
@@ -28,6 +33,7 @@ vi.mock("@/features/auth/queries/auth-query.tsx", () => ({
 vi.mock("@/features/user/hooks/use-current-user", () => ({
   default: () => ({ data: { user: { id: "user-1" } } }),
 }));
+const wrappedYdoc = new Y.Doc();
 const localDoc = {
   ydoc: new Y.Doc(),
   hasCachedDocument: true,
@@ -87,6 +93,7 @@ function renderEditor() {
 
 beforeEach(() => {
   h.room.mockClear();
+  h.notice.mockClear();
 });
 
 describe("PageEditor without a collab token", () => {
@@ -97,6 +104,15 @@ describe("PageEditor without a collab token", () => {
 
     expect(h.room).toHaveBeenCalled();
     expect(h.room.mock.lastCall?.[0]).toHaveProperty("token", undefined);
+  });
+
+  it("hands the page ydoc through the refused-edits notice", () => {
+    h.mountOffline = true;
+
+    renderEditor();
+
+    expect(h.notice).toHaveBeenCalledWith(localDoc, "page-1");
+    expect(h.room.mock.lastCall?.[0]).toHaveProperty("document", wrappedYdoc);
   });
 
   it("does not mount the room when the offline gate denies", () => {
