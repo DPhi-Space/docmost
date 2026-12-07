@@ -21,6 +21,7 @@ describe('PageController update', () => {
     const controller = new PageController(
       pageService as any,
       pageRepo as any,
+      {} as any, // pagePermissionRepo
       {} as any,
       {} as any,
       pageAccessService as any,

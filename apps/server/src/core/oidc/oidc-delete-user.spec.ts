@@ -62,6 +62,7 @@ describe('WorkspaceService.deleteUser and OIDC links', () => {
       { deleteUserConnections: jest.fn() } as any,
       { disconnectUser: jest.fn() } as any,
       { recheckAccess: jest.fn() } as any,
+      { refreshSeatUsage: jest.fn(), assertSeatsAvailable: jest.fn() } as any,
     );
 
     await service.deleteUser(

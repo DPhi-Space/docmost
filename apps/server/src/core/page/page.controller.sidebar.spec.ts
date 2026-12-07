@@ -34,6 +34,7 @@ describe('PageController getSidebarPages', () => {
     const controller = new PageController(
       pageService as any,
       pageRepo as any,
+      {} as any, // pagePermissionRepo
       {} as any,
       spaceAbility as any,
       {} as any,
