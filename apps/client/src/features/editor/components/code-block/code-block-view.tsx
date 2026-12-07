@@ -24,14 +24,15 @@ export default function CodeBlockView(props: NodeViewProps) {
     language || null,
   );
   const [isSelected, setIsSelected] = useState(false);
-  const isMermaid = language === "mermaid";
-  const wasMermaid = useRef(isMermaid);
+  // Diagram languages hide their source and show a rendered preview.
+  const isDiagram = language === "mermaid" || language === "d2";
+  const wasDiagram = useRef(isDiagram);
 
-  // before paint, so a block that becomes mermaid does not hide its source for a frame
+  // before paint, so a block that becomes a diagram does not hide its source for a frame
   useLayoutEffect(() => {
-    // only mermaid hides its source, and finding a block's position is slow on long pages
-    if (!isMermaid) {
-      wasMermaid.current = false;
+    // only diagrams hide their source, and finding a block's position is slow on long pages
+    if (!isDiagram) {
+      wasDiagram.current = false;
       return;
     }
 
@@ -46,15 +47,15 @@ export default function CodeBlockView(props: NodeViewProps) {
       setIsSelected(isNodeSelected);
     };
 
-    // the caret can already be in a block that just became mermaid
-    if (!wasMermaid.current) updateSelection();
-    wasMermaid.current = true;
+    // the caret can already be in a block that just became a diagram
+    if (!wasDiagram.current) updateSelection();
+    wasDiagram.current = true;
 
     editor.on("selectionUpdate", updateSelection);
     return () => {
       editor.off("selectionUpdate", updateSelection);
     };
-  }, [editor, isMermaid, getPos(), node.nodeSize]);
+  }, [editor, isDiagram, getPos(), node.nodeSize]);
 
   const isEditable = useEditorState({
     editor,
@@ -111,16 +112,7 @@ export default function CodeBlockView(props: NodeViewProps) {
       <pre
         spellCheck="false"
         hidden={
-<<<<<<< HEAD
-          ((language === "mermaid" && !isEditable) ||
-            (language === "mermaid" && !isSelected)) &&
-=======
-          // Diagram languages (mermaid, d2) hide their source and show a
-          // rendered preview when the block is read-only or unselected.
-          (((language === "mermaid" || language === "d2") &&
-            !editor.isEditable) ||
-            ((language === "mermaid" || language === "d2") && !isSelected)) &&
->>>>>>> 642150f83 (feat: D2 diagram rendering (client-side, modeled on Mermaid) (#5))
+          (isDiagram && (!isEditable || !isSelected)) &&
           node.textContent.length > 0
         }
       >
