@@ -66,6 +66,20 @@ export class PersonalSpaceService {
       throw new BadRequestException('You already have a personal space');
     }
 
+    // A second space would make the trashed one unrestorable (the unique index
+    // only covers live spaces), and the trash cleanup would then purge it.
+    // Restoring a space needs the workspace-level ability, so the owner can
+    // only ask an admin.
+    const trashed = await this.spaceRepo.findTrashedPersonalSpace(
+      user.id,
+      workspace.id,
+    );
+    if (trashed) {
+      throw new BadRequestException(
+        'Your personal space is in the trash. Ask a workspace admin to restore it',
+      );
+    }
+
     const name = dto?.name?.trim() || defaultSpaceName(user);
     const slug = await this.generateSlug(name, workspace.id);
 
