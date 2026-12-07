@@ -4,7 +4,10 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { jsonToNode, templateExtensions } from '../../collaboration/collaboration.util';
+import {
+  jsonToNode,
+  templateExtensions,
+} from '../../collaboration/collaboration.util';
 import { generateHTML } from '../../common/helpers/prosemirror/html';
 import { ExportFormat } from './dto/export-dto';
 import { Page } from '@docmost/db/types/entity.types';
@@ -49,7 +52,16 @@ import {
 } from '@docmost/editor-ext';
 import { validate as isValidUUID } from 'uuid';
 
-type AllowedAttachment = { id: string; fileName: string; filePath: string };
+type AllowedAttachment = {
+  id: string;
+  fileName: string;
+  filePath: string;
+  fileSize?: number | string | null;
+};
+
+// docx hashes every embedded image in a JS array, at many times its size.
+export const DOCX_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+export const DOCX_MAX_TOTAL_IMAGE_BYTES = 50 * 1024 * 1024;
 
 const exportExtensions = templateExtensions.map((extension) =>
   extension.name === ItemsByLabel.name
@@ -142,20 +154,42 @@ export class ExportService {
     const attachmentBySrc = new Map<string, AllowedAttachment>();
     doc.descendants((node) => {
       const attachment = allowed.get(node.attrs?.attachmentId);
-      if (attachment) {
-        attachmentBySrc.set(
-          node.attrs.src || node.attrs.attachmentId,
-          attachment,
-        );
+      if (!attachment) return;
+      const src = node.attrs.src || node.attrs.attachmentId;
+      // Nodes can share a src with different ids; keep the one the src names.
+      const existing = attachmentBySrc.get(src);
+      if (!existing || !src.includes(existing.id)) {
+        attachmentBySrc.set(src, attachment);
       }
     });
+
+    const reads = new Map<string, Promise<Buffer>>();
+    let embeddedBytes = 0;
+    const fits = (size: number) =>
+      size <= DOCX_MAX_IMAGE_BYTES &&
+      embeddedBytes + size <= DOCX_MAX_TOTAL_IMAGE_BYTES;
 
     return pageNodeToDocxBuffer(doc, async (src) => {
       const attachment = attachmentBySrc.get(src);
       if (!attachment) {
         throw new Error('Image not embeddable');
       }
-      return this.storageService.read(attachment.filePath);
+      const storedSize = Number(attachment.fileSize) || 0;
+      if (!fits(storedSize)) {
+        throw new Error('Image too large to embed');
+      }
+      let read = reads.get(attachment.id);
+      if (!read) {
+        read = this.storageService.read(attachment.filePath);
+        reads.set(attachment.id, read);
+      }
+      const buffer = await read;
+      const size = Math.max(storedSize, buffer.length);
+      if (!fits(size)) {
+        throw new Error('Image too large to embed');
+      }
+      embeddedBytes += size;
+      return buffer;
     });
   }
 
@@ -381,7 +415,11 @@ export class ExportService {
         );
 
         if (includeAttachments) {
-          await this.zipAttachments(updatedJsonContent, folder, allowedAttachments);
+          await this.zipAttachments(
+            updatedJsonContent,
+            folder,
+            allowedAttachments,
+          );
           updatedJsonContent = updateAttachmentUrlsToLocalPaths(
             updatedJsonContent,
             allowedAttachments,
@@ -463,7 +501,9 @@ export class ExportService {
     for (const siblings of Object.values(tree)) {
       for (const page of siblings) {
         if (!spaceId) spaceId = page.spaceId;
-        for (const id of getAttachmentIds(getProsemirrorContent(page.content))) {
+        for (const id of getAttachmentIds(
+          getProsemirrorContent(page.content),
+        )) {
           allAttachmentIds.add(id);
         }
       }
@@ -475,7 +515,7 @@ export class ExportService {
 
     const attachments = await this.db
       .selectFrom('attachments')
-      .select(['id', 'fileName', 'filePath', 'pageId'])
+      .select(['id', 'fileName', 'filePath', 'fileSize', 'pageId'])
       .where('id', 'in', [...allAttachmentIds])
       .where('spaceId', '=', spaceId)
       .execute();
@@ -484,9 +524,7 @@ export class ExportService {
     if (!ignorePermissions && userId) {
       const ownerPageIds = [
         ...new Set(
-          attachments
-            .map((a) => a.pageId)
-            .filter((id): id is string => !!id),
+          attachments.map((a) => a.pageId).filter((id): id is string => !!id),
         ),
       ];
       const accessible = ownerPageIds.length

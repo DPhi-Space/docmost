@@ -62,27 +62,29 @@ const page = {
 
 // answers the attachments select with both images; the hidden one belongs to a
 // page the user cannot open
-function buildDb() {
+const DEFAULT_ROWS = [
+  {
+    id: IMAGE_ID,
+    file_name: 'pic.png',
+    file_path: 'files/pic.png',
+    file_size: PNG.length,
+    page_id: PAGE_ID,
+  },
+  {
+    id: HIDDEN_IMAGE_ID,
+    file_name: 'pic.png',
+    file_path: 'files/hidden.png',
+    file_size: PNG.length,
+    page_id: OTHER_PAGE_ID,
+  },
+];
+
+function buildDb(rows: any[] = DEFAULT_ROWS) {
   const driver = new DummyDriver();
   driver.acquireConnection = async () =>
     ({
       executeQuery: async (query: CompiledQuery) => ({
-        rows: query.sql.includes('from "attachments"')
-          ? [
-              {
-                id: IMAGE_ID,
-                file_name: 'pic.png',
-                file_path: 'files/pic.png',
-                page_id: PAGE_ID,
-              },
-              {
-                id: HIDDEN_IMAGE_ID,
-                file_name: 'pic.png',
-                file_path: 'files/hidden.png',
-                page_id: OTHER_PAGE_ID,
-              },
-            ]
-          : [],
+        rows: query.sql.includes('from "attachments"') ? rows : [],
       }),
       streamQuery: async function* () {},
     }) as any;
@@ -103,6 +105,7 @@ function build(opts: {
   canReadSpace?: boolean;
   canAccessPage?: boolean;
   foundPage?: any;
+  attachmentRows?: any[];
 }) {
   const storage = { read: jest.fn(async () => PNG) };
   const pageRepo = {
@@ -116,7 +119,7 @@ function build(opts: {
       filterAccessiblePageIds: async ({ pageIds }: { pageIds: string[] }) =>
         pageIds.filter((id) => id === PAGE_ID),
     } as any,
-    buildDb() as any,
+    buildDb(opts.attachmentRows) as any,
     storage as any,
     {} as any,
     { getUrl: () => 'https://docs.example.com' } as any,
@@ -312,5 +315,94 @@ describe('POST /docx-export', () => {
     ]) {
       expect(xml).toContain(text);
     }
+  });
+
+  describe('image budget', () => {
+    const MB = 1024 * 1024;
+    const idFor = (n: number) =>
+      `019a4f3e-0000-7000-8000-${String(100 + n).padStart(12, '0')}`;
+    const row = (id: string, fileSize: number) => ({
+      id,
+      file_name: 'pic.png',
+      file_path: `files/${id}.png`,
+      file_size: String(fileSize),
+      page_id: PAGE_ID,
+    });
+    const withImages = (ids: string[]) => ({
+      ...page,
+      content: { type: 'doc', content: ids.map(image) },
+    });
+    const embeddedImages = async (res: any) => {
+      const zip = await JSZip.loadAsync(res.send.mock.calls[0][0]);
+      const xml = await zip.file('word/document.xml').async('string');
+      return (xml.match(/r:embed=/g) ?? []).length;
+    };
+
+    it('reads an attachment used several times only once', async () => {
+      const { run, res, storage } = build({
+        foundPage: withImages([IMAGE_ID, IMAGE_ID, IMAGE_ID]),
+      });
+
+      await run();
+
+      expect(storage.read).toHaveBeenCalledTimes(1);
+      expect(await embeddedImages(res)).toBe(3);
+    });
+
+    it('skips an oversized image without reading it', async () => {
+      const big = idFor(1);
+      const { run, res, storage } = build({
+        foundPage: withImages([big, IMAGE_ID]),
+        attachmentRows: [row(big, 11 * MB), row(IMAGE_ID, PNG.length)],
+      });
+
+      await run();
+
+      expect(storage.read).toHaveBeenCalledTimes(1);
+      expect(storage.read).toHaveBeenCalledWith(`files/${IMAGE_ID}.png`);
+      expect(await embeddedImages(res)).toBe(1);
+    });
+
+    it('stops embedding once the total budget is spent', async () => {
+      const ids = [1, 2, 3, 4, 5, 6].map(idFor);
+      const { run, res, storage } = build({
+        foundPage: withImages(ids),
+        attachmentRows: ids.map((id) => row(id, 9 * MB)),
+      });
+
+      await run();
+
+      expect(storage.read).toHaveBeenCalledTimes(5);
+      expect(storage.read).not.toHaveBeenCalledWith(`files/${ids[5]}.png`);
+      expect(await embeddedImages(res)).toBe(5);
+    });
+
+    it('embeds the attachment a shared src names', async () => {
+      const other = idFor(7);
+      const { run, storage } = build({
+        foundPage: {
+          ...page,
+          content: {
+            type: 'doc',
+            content: [
+              image(IMAGE_ID),
+              {
+                type: 'image',
+                attrs: {
+                  src: `/api/files/${IMAGE_ID}/pic.png`,
+                  attachmentId: other,
+                },
+              },
+            ],
+          },
+        },
+        attachmentRows: [row(IMAGE_ID, PNG.length), row(other, PNG.length)],
+      });
+
+      await run();
+
+      expect(storage.read).toHaveBeenCalledTimes(1);
+      expect(storage.read).toHaveBeenCalledWith(`files/${IMAGE_ID}.png`);
+    });
   });
 });
