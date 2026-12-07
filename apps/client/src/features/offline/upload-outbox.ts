@@ -39,8 +39,8 @@
  *    keeps the blob (the service worker keeps rendering it), and is deleted
  *    only once the rewrite has landed — or once the node is known deleted.
  *
- * A separate IndexedDB **database**, for the same reason `sync-markers.ts` and
- * `dirty-pages.ts` use one: idb-keyval's `createStore` opens at version 1 and
+ * A separate IndexedDB **database**, for the same reason `dirty-pages.ts` uses
+ * one: idb-keyval's `createStore` opens at version 1 and
  * creates its store in the upgrade callback, so a second store name against an
  * existing database never runs the upgrade and every transaction then fails
  * with `NotFoundError`.
@@ -137,7 +137,7 @@ export interface UploadOutboxBackend {
 
 /**
  * Resolved lazily and always inside a `try`, for the reason spelled out in
- * `sync-markers.ts`: `createStore` opens an IndexedDB connection as a side
+ * `dirty-pages.ts`: `createStore` opens an IndexedDB connection as a side
  * effect, so at module scope it would create the database in sessions that
  * never turn offline editing on and would throw on import under jsdom.
  */

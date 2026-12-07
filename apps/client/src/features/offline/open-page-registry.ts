@@ -72,8 +72,45 @@ export function getOpenPage(): string | null {
   return openPageId;
 }
 
+interface OpenPageDrafts {
+  resumeDrafts(): Promise<void>;
+}
+
+const draftCaches = new Map<string, OpenPageDrafts>();
+
+/**
+ * The open editor's draft cache, so background sync can hand back draft
+ * owners it held while the editor opened the page: `PageDraftCache` adopts
+ * another owner's drafts only on authentication, and skips owners whose Web
+ * Lock is held at that moment.
+ */
+export function registerOpenPageDrafts(
+  pageId: string,
+  cache: OpenPageDrafts,
+): () => void {
+  draftCaches.set(pageId, cache);
+  return () => {
+    if (draftCaches.get(pageId) === cache) draftCaches.delete(pageId);
+  };
+}
+
+/**
+ * Ask the open editor to adopt drafts a background session has just released.
+ * Waits one task first: a Web Lock is released only after the holder's promise
+ * settles. `resumeDrafts` replays nothing unless the editor may write.
+ */
+export async function resumeOpenPageDrafts(pageId: string): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  try {
+    await draftCaches.get(pageId)?.resumeDrafts();
+  } catch {
+    // The editor reports its own storage errors; its next authentication retries.
+  }
+}
+
 /** Test seam: module state has to be resettable between cases. */
 export function resetOpenPageForTests(): void {
   openPageId = null;
   listeners.clear();
+  draftCaches.clear();
 }

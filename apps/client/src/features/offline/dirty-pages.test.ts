@@ -5,7 +5,7 @@ import {
   clearDirtyPages,
   listDirtyPages,
   markDirtyPageBlocked,
-  recordDirtyPage,
+  resyncCandidates,
   selectPagesToResync,
   type DirtyPageBackend,
   type DirtyPageRecord,
@@ -36,107 +36,84 @@ function failingBackend(): DirtyPageBackend {
   };
 }
 
-describe("recordDirtyPage", () => {
-  let backend: ReturnType<typeof memoryBackend>;
-  beforeEach(() => {
-    backend = memoryBackend();
-  });
+describe("markDirtyPageBlocked", () => {
+  it("creates a journal-backed entry for a page refused on its first push", async () => {
+    const backend = memoryBackend();
 
-  it("stores the page with both timestamps on the first edit", async () => {
-    await recordDirtyPage("page-1", undefined, backend, 1_000);
+    await markDirtyPageBlocked("page-1", "no-access", { title: "Notes" }, backend, 42);
 
     expect(backend.map.get("page-1")).toEqual({
       pageId: "page-1",
-      dirtySince: 1_000,
-      updatedAt: 1_000,
-      link: undefined,
+      dirtySince: 42,
+      updatedAt: 42,
+      journal: true,
+      blocked: { reason: "no-access", at: 42 },
+      link: { title: "Notes" },
     });
   });
 
-  it("keeps the original dirtySince across later edits", async () => {
-    await recordDirtyPage("page-1", undefined, backend, 1_000);
-    await recordDirtyPage("page-1", undefined, backend, 5_000);
+  it("keeps a legacy entry legacy, its age and a link it already had", async () => {
+    const backend = memoryBackend();
+    backend.map.set("page-1", {
+      pageId: "page-1",
+      dirtySince: 1,
+      updatedAt: 1,
+      link: { slugId: "abc" },
+    });
 
-    expect(backend.map.get("page-1")).toMatchObject({
-      dirtySince: 1_000,
-      updatedAt: 5_000,
+    await markDirtyPageBlocked("page-1", "not-accepted", undefined, backend, 9);
+
+    expect(backend.map.get("page-1")).toEqual({
+      pageId: "page-1",
+      dirtySince: 1,
+      updatedAt: 9,
+      link: { slugId: "abc" },
+      blocked: { reason: "not-accepted", at: 9 },
     });
   });
 
-  it("keeps a blocked mark when the user edits the page again", async () => {
-    // Typing more does not make a locked page writable. The mark is the
-    // server's last answer and only a *push* may clear it.
-    await recordDirtyPage("page-1", undefined, backend, 1_000);
-    await markDirtyPageBlocked("page-1", "not-accepted", backend, 2_000);
-
-    await recordDirtyPage("page-1", undefined, backend, 3_000);
-
-    expect(backend.map.get("page-1")?.blocked).toEqual({
-      reason: "not-accepted",
-      at: 2_000,
-    });
-  });
-
-  it("keeps a previously captured link when a later edit knows nothing", async () => {
-    await recordDirtyPage("page-1", { slugId: "abc", title: "Notes" }, backend, 1);
-    await recordDirtyPage("page-1", undefined, backend, 2);
-
-    expect(backend.map.get("page-1")?.link).toEqual({
-      slugId: "abc",
-      title: "Notes",
-    });
-  });
-
-  it("upgrades the link when a later edit knows more", async () => {
-    await recordDirtyPage("page-1", undefined, backend, 1);
-    await recordDirtyPage(
-      "page-1",
-      { slugId: "abc", title: "Notes", spaceSlug: "eng" },
-      backend,
-      2,
-    );
-
-    expect(backend.map.get("page-1")?.link).toEqual({
-      slugId: "abc",
-      title: "Notes",
-      spaceSlug: "eng",
-    });
-  });
-
-  it("reports a refused write instead of swallowing it", async () => {
-    // A page that could not be registered is a page a later session expiry
-    // will not know to preserve, so the caller is told rather than left to
-    // assume the edit is tracked.
+  it("never throws when the store is unusable", async () => {
     await expect(
-      recordDirtyPage("page-1", undefined, failingBackend()),
-    ).resolves.toBe(false);
-  });
-
-  it("reports success on a store that accepts the write", async () => {
-    await expect(recordDirtyPage("page-1", undefined, backend)).resolves.toBe(
-      true,
-    );
+      markDirtyPageBlocked("page-1", "no-access", undefined, failingBackend()),
+    ).resolves.toBeUndefined();
   });
 });
 
-describe("markDirtyPageBlocked", () => {
-  it("does not resurrect an entry another tab has already pushed", async () => {
-    const backend = memoryBackend();
+describe("resyncCandidates", () => {
+  const legacy: DirtyPageRecord = { pageId: "old", dirtySince: 1, updatedAt: 1 };
+  const refused: DirtyPageRecord = {
+    pageId: "refused",
+    dirtySince: 2,
+    updatedAt: 2,
+    journal: true,
+    blocked: { reason: "not-accepted", at: 2 },
+  };
 
-    await markDirtyPageBlocked("gone", "no-access", backend, 1);
-
-    expect(backend.map.size).toBe(0);
+  it("adds every page whose journal holds drafts", () => {
+    expect(resyncCandidates([], ["a"], 5)).toEqual({
+      pages: [{ pageId: "a", dirtySince: 5, updatedAt: 5, journal: true }],
+      stale: [],
+    });
   });
 
-  it("records the reason and the time", async () => {
-    const backend = memoryBackend();
-    await recordDirtyPage("page-1", undefined, backend, 1);
+  it("keeps a blocked mark for a page that still holds drafts, once", () => {
+    const { pages, stale } = resyncCandidates([refused], ["refused"], 5);
 
-    await markDirtyPageBlocked("page-1", "no-access", backend, 42);
+    expect(pages).toEqual([refused]);
+    expect(stale).toEqual([]);
+  });
 
-    expect(backend.map.get("page-1")?.blocked).toEqual({
-      reason: "no-access",
-      at: 42,
+  it("drops a journal-backed mark whose drafts are gone, but never a legacy entry", () => {
+    const { pages, stale } = resyncCandidates([legacy, refused], [], 5);
+
+    expect(stale).toEqual(["refused"]);
+    expect(pages).toEqual([legacy]);
+  });
+
+  it("drops nothing when the journals could not be listed", () => {
+    expect(resyncCandidates([legacy, refused], null, 5)).toEqual({
+      pages: [legacy, refused],
+      stale: [],
     });
   });
 });
@@ -148,7 +125,7 @@ describe("listDirtyPages", () => {
 
   it("drops records that are not shaped like a dirty page", async () => {
     const backend = memoryBackend();
-    await recordDirtyPage("page-1", undefined, backend, 1);
+    await markDirtyPageBlocked("page-1", "no-access", undefined, backend, 1);
     backend.map.set("junk", { nope: true } as unknown as DirtyPageRecord);
 
     expect(await listDirtyPages(backend)).toHaveLength(1);
@@ -158,8 +135,8 @@ describe("listDirtyPages", () => {
 describe("clearDirtyPage / clearDirtyPages", () => {
   it("removes one entry and then all of them", async () => {
     const backend = memoryBackend();
-    await recordDirtyPage("a", undefined, backend, 1);
-    await recordDirtyPage("b", undefined, backend, 2);
+    await markDirtyPageBlocked("a", "no-access", undefined, backend, 1);
+    await markDirtyPageBlocked("b", "no-access", undefined, backend, 2);
 
     await clearDirtyPage("a", backend);
     expect(backend.map.size).toBe(1);

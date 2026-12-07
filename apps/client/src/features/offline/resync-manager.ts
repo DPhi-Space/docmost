@@ -4,15 +4,15 @@
  *
  * Everything genuinely difficult about it is elsewhere and deliberately so:
  * the per-page verdict is `resync-page.ts`, the provider lifecycle is
- * `resync-session.ts`, the store is `dirty-pages.ts`. What is left here is
- * *when* to run and *how many at a time*, which is where the three exclusion
- * rules live.
+ * `resync-session.ts`, which pages hold drafts is `draft-journals.ts`, and the
+ * blocked marks are `dirty-pages.ts`. What is left here is *when* to run and
+ * *how many at a time*, which is where the exclusion rules live.
  *
  * ## Three exclusions, three different mechanisms
  *
  * 1. **One page at a time, in this tab.** Strictly serial — the loop awaits
  *    each page. Concurrency here would mean several sockets and several
- *    y-indexeddb writers competing on a device that has just proved its network
+ *    journal writers competing on a device that has just proved its network
  *    is unreliable, for no user-visible gain.
  * 2. **One tab at a time, in this browser.** `navigator.locks.request` with
  *    `ifAvailable: true`, so a second tab *declines* rather than queueing — a
@@ -22,12 +22,16 @@
  *    the pass is idempotent, and refusing to sync is the worse failure.
  * 3. **Never the page on screen.** `open-page-registry.ts`, checked before each
  *    page *and* on every poll while one is in flight, because the user can
- *    navigate into a page mid-push.
+ *    navigate into a page mid-push. When that happens the editor is handed the
+ *    draft owners the session held (`resumeOpenPageDrafts`). Drafts another
+ *    tab's editor still owns are skipped per draft owner by `PageDraftCache`'s
+ *    Web Locks (`held`); that tab pushes them itself.
  *
  * ## Triggers and backoff
  *
  * Reconnecting (`online`), starting the app, and a slow timer while entries
- * remain. The retry schedule is explicit rather than a formula so it can be
+ * remain. Only the change-of-circumstances passes scan every draft journal;
+ * the timer retries the registry and the pages the last scan found. The retry schedule is explicit rather than a formula so it can be
  * read at a glance and asserted in a test. It deviates from the issue's "~60 s
  * with backoff" at the front: the first retry is 5 s, because the common case
  * is a reconnect that flapped and recovering from it in five seconds is worth
@@ -44,29 +48,33 @@
 import { getCollabToken } from "@/features/auth/services/auth-service";
 import type { ICollabToken } from "@/features/auth/types/auth.types";
 import { queryClient } from "@/main";
-import { isCollabTokenExpired } from "./collab-auth";
+import { isCollabTokenExpired, readCollabTokenClaims } from "./collab-auth";
 import {
   blockedPages,
   clearDirtyPage,
   listDirtyPages,
   markDirtyPageBlocked,
   readOfflineDataOwner,
+  resyncCandidates,
   selectPagesToResync,
   type OfflineDataOwner,
 } from "./dirty-pages";
+import { resolveDirtyPageLink } from "./dirty-page-link";
+import { listPagesWithDrafts } from "./draft-journals";
 import { isOfflineEditingEnabled } from "./offline-editing-settings";
 import {
   getSettledUserId,
   offlineDataIsOurs,
   subscribeOwnership,
 } from "./data-ownership";
-import { getOpenPage } from "./open-page-registry";
+import { getOpenPage, resumeOpenPageDrafts } from "./open-page-registry";
 import { isServerReachable, subscribeReachability } from "./reachability";
 import { openResyncSession } from "./resync-session";
 import {
   resyncPage,
   type PageResyncOutcome,
   type ResyncPageDeps,
+  type ResyncTarget,
 } from "./resync-page";
 import { setResyncState } from "./resync-state";
 import {
@@ -111,7 +119,7 @@ export interface ResyncPassSummary {
   attempted: number;
   synced: number;
   blocked: number;
-  /** Pages left for a later pass: transport failures and aborts. */
+  /** Pages left for a later pass: transport failures, held drafts, aborts. */
   deferred: number;
   /** Another tab held the lock; nothing was attempted here. */
   skipped: boolean;
@@ -123,8 +131,12 @@ export interface ResyncManagerDeps {
   listDirtyPages: typeof listDirtyPages;
   clearDirtyPage: typeof clearDirtyPage;
   markDirtyPageBlocked: typeof markDirtyPageBlocked;
+  /** Pages whose draft journal for this user holds drafts; null if unknown. */
+  listDraftPages: (userId: string) => Promise<string[] | null>;
   getOpenPage: () => string | null;
-  resyncOnePage: (pageId: string) => Promise<PageResyncOutcome>;
+  /** Hand drafts a session held back to the editor that has the page open. */
+  resumeOpenPage: (pageId: string) => Promise<void>;
+  resyncOnePage: (target: ResyncTarget) => Promise<PageResyncOutcome>;
   withLock: <T>(name: string, run: () => Promise<T>) => Promise<T | undefined>;
   isEnabled: () => boolean;
   isOnline: () => boolean;
@@ -181,9 +193,17 @@ export interface ResyncManagerDeps {
  * is what schedules it. Never rejects — a pass that throws would leave the
  * schedule without a next tick.
  */
+/** What one manager carries from pass to pass. */
+export interface ResyncPassState {
+  /** Pages the last full journal scan found, minus those pushed since. */
+  scan: { userId: string; pages: string[] } | null;
+  stopped: () => boolean;
+}
+
 export async function runResyncPass(
   trigger: ResyncTrigger,
   deps: ResyncManagerDeps,
+  state: ResyncPassState = { scan: null, stopped: () => false },
 ): Promise<ResyncPassSummary> {
   const empty: ResyncPassSummary = {
     attempted: 0,
@@ -223,12 +243,15 @@ export async function runResyncPass(
      * be out of step with the disk: a browser run caught a pass pushing the
      * previous user's document because the flag had been opened while the erase
      * that followed it was still in flight. The stamp lives beside the records
-     * in one IndexedDB store, so it cannot disagree with them.
+     * in one IndexedDB store, so it cannot disagree with them. The same user id
+     * selects whose draft journals are read; no other user's is ever opened.
      */
+    const userId = deps.currentUserId();
     const owner = await deps.readOfflineDataOwner();
     if (
+      !userId ||
       owner.status === "unreadable" ||
-      (owner.status === "known" && owner.ownerUserId !== deps.currentUserId())
+      (owner.status === "known" && owner.ownerUserId !== userId)
     ) {
       deps.log("offline resync: registry is not this user's, standing down");
       return empty;
@@ -239,13 +262,42 @@ export async function runResyncPass(
     // refused upload) would just burn its timeout again.
     const includeBlocked = trigger !== "periodic";
 
-    const records = await deps.listDirtyPages();
-    const pages = selectPagesToResync(records, {
+    // Opening every journal is the expensive part of a pass; the timer reuses
+    // the last scan instead.
+    let journals: string[] | null = null;
+    if (trigger !== "periodic" || state.scan?.userId !== userId) {
+      journals = await deps.listDraftPages(userId);
+      state.scan = journals ? { userId, pages: [...journals] } : null;
+    }
+    const { pages: candidates, stale } = resyncCandidates(
+      await deps.listDirtyPages(),
+      journals,
+      deps.now(),
+    );
+    const scanned = state.scan?.userId === userId ? state.scan.pages : [];
+    if (!journals) {
+      const known = new Set(candidates.map((page) => page.pageId));
+      for (const pageId of scanned) {
+        if (!known.has(pageId)) {
+          const now = deps.now();
+          candidates.push({ pageId, dirtySince: now, updatedAt: now, journal: true });
+        }
+      }
+    }
+    for (const pageId of stale) await deps.clearDirtyPage(pageId);
+    const pages = selectPagesToResync(candidates, {
       openPageId: deps.getOpenPage(),
       includeBlocked,
     });
 
     const summary: ResyncPassSummary = { ...empty, attempted: pages.length };
+    // Logout, a change of user, the switch, or the manager stopping must halt
+    // the pass between pages, not only at its start.
+    const mayContinue = () =>
+      !state.stopped() &&
+      deps.isEnabled() &&
+      deps.offlineDataIsOurs() &&
+      deps.currentUserId() === userId;
 
     if (pages.length > 0) {
       deps.log(
@@ -259,21 +311,32 @@ export async function runResyncPass(
         // Re-checked every page: connectivity can die mid-pass, and stopping
         // early is what keeps the failure a deferral rather than a wall of
         // 30-second timeouts.
-        if (!deps.isOnline()) {
+        if (!deps.isOnline() || !mayContinue()) {
           // Assigned, not accumulated: pages already deferred one at a time
           // are part of the same remainder.
           summary.deferred = pages.length - summary.synced - summary.blocked;
           break;
         }
 
-        const outcome = await deps.resyncOnePage(page.pageId);
+        const outcome = await deps.resyncOnePage({
+          pageId: page.pageId,
+          userId,
+          legacy: !page.journal,
+        });
+        if (deps.getOpenPage() === page.pageId) await deps.resumeOpenPage(page.pageId);
         switch (outcome.status) {
           case "synced":
             await deps.clearDirtyPage(page.pageId);
+            if (state.scan?.userId === userId)
+              state.scan.pages = state.scan.pages.filter((id) => id !== page.pageId);
             summary.synced += 1;
             break;
           case "blocked":
-            await deps.markDirtyPageBlocked(page.pageId, outcome.reason);
+            await deps.markDirtyPageBlocked(
+              page.pageId,
+              outcome.reason,
+              resolveDirtyPageLink(page.pageId),
+            );
             summary.blocked += 1;
             deps.log(
               `offline resync: ${page.pageId} refused by the server`,
@@ -281,7 +344,7 @@ export async function runResyncPass(
             );
             break;
           default:
-            // `retry` and `aborted` both leave the entry exactly as it was.
+            // `retry`, `held` and `aborted` leave the entry exactly as it was.
             summary.deferred += 1;
             deps.log(
               `offline resync: ${page.pageId} deferred`,
@@ -303,7 +366,7 @@ export async function runResyncPass(
      * of the pass its summary.
      */
     try {
-      summary.uploads = await deps.replayUploads(includeBlocked);
+      if (mayContinue()) summary.uploads = await deps.replayUploads(includeBlocked);
     } catch (error) {
       deps.log("offline uploads: replay failed", error);
     }
@@ -373,6 +436,7 @@ export function createResyncManager(
   const deps: ResyncManagerDeps = { ...createDefaultResyncDeps(), ...overrides };
 
   let stopped = false;
+  const passState: ResyncPassState = { scan: null, stopped: () => stopped };
   let running = false;
   /** A trigger that arrived while a pass was in flight, to run after it. */
   let queued: ResyncTrigger | null = null;
@@ -406,7 +470,7 @@ export function createResyncManager(
     running = true;
     cancelTimer();
     try {
-      const summary = await runResyncPass(trigger, deps);
+      const summary = await runResyncPass(trigger, deps, passState);
       // A pass triggered by a *change of circumstances* restarts the backoff
       // from the beginning, so a user who reconnects is not still serving a
       // ten-minute delay accumulated inside a tunnel. It does not skip the
@@ -466,25 +530,50 @@ export function createResyncManager(
 }
 
 /**
- * A collaboration token, reusing the editor's cached one.
+ * A collaboration token for `userId`, reusing the editor's cached one.
  *
- * `["collab-token"]` is the exact key `useCollabToken` writes, so a session
- * with an open editor pays nothing here, and a refresh made here is picked up
- * by the editor. The token is a 24 h JWT; `isCollabTokenExpired` is the
- * non-throwing reader phase 2 introduced, and answers "expired" for a missing
- * or unreadable token, which routes into the refetch below.
+ * Only a token whose subject is `userId` is ever returned: the journal pushed
+ * belongs to that user, and a session cookie that now belongs to someone else
+ * must not push it under their identity. A fresh token is stored under the
+ * key `useCollabToken` uses (`["collab-token", workspaceId, userId]`).
  */
-async function fetchCollabToken(): Promise<string | undefined> {
-  const cached = queryClient.getQueryData<ICollabToken>(["collab-token"]);
-  if (cached?.token && !isCollabTokenExpired(cached.token)) return cached.token;
+export async function fetchCollabToken(
+  userId: string,
+): Promise<string | undefined> {
+  const usable = (token: string | undefined): token is string =>
+    !!token &&
+    !isCollabTokenExpired(token) &&
+    readCollabTokenClaims(token)?.sub === userId;
+  for (const [, data] of queryClient.getQueriesData<ICollabToken>({
+    queryKey: ["collab-token"],
+  })) {
+    if (usable(data?.token)) return data.token;
+  }
   try {
     const fresh = await getCollabToken();
-    if (fresh?.token) queryClient.setQueryData(["collab-token"], fresh);
-    return fresh?.token;
+    if (!usable(fresh?.token)) return undefined;
+    const claims = readCollabTokenClaims(fresh.token);
+    queryClient.setQueryData(
+      ["collab-token", claims?.workspaceId, userId],
+      fresh,
+    );
+    return fresh.token;
   } catch {
     // Offline, or the API is down: the pass defers and the schedule retries.
     return undefined;
   }
+}
+
+/**
+ * Ids of the pages in the query cache, read from the page data rather than the
+ * keys, which are slugs as often as ids. The fallback when the browser cannot
+ * enumerate its databases.
+ */
+function cachedPageIds(): string[] {
+  return queryClient
+    .getQueriesData<{ id?: unknown }>({ queryKey: ["pages"] })
+    .map(([, page]) => page?.id)
+    .filter((id): id is string => typeof id === "string");
 }
 
 /**
@@ -520,7 +609,10 @@ export async function withWebLock<T>(
  */
 export function createDefaultResyncDeps(): ResyncManagerDeps {
   const perPageDeps = (): ResyncPageDeps => ({
-    openSession: openResyncSession,
+    openSession: (target, token) =>
+      openResyncSession(target, token, {
+        shouldAbort: () => getOpenPage() === target.pageId,
+      }),
     getToken: fetchCollabToken,
     isTokenExpired: (token) => isCollabTokenExpired(token),
     // Re-read on every poll, not captured: the user can navigate into a page
@@ -535,7 +627,10 @@ export function createDefaultResyncDeps(): ResyncManagerDeps {
     clearDirtyPage,
     markDirtyPageBlocked,
     getOpenPage,
-    resyncOnePage: (pageId) => resyncPage(pageId, perPageDeps()),
+    resumeOpenPage: resumeOpenPageDrafts,
+    listDraftPages: (userId) =>
+      listPagesWithDrafts(userId, { knownPageIds: cachedPageIds }),
+    resyncOnePage: (target) => resyncPage(target, perPageDeps()),
     /** Exposed for the wiring test; not part of `ResyncManagerDeps`. */
     perPageDeps,
     replayUploads: (includeBlocked) =>

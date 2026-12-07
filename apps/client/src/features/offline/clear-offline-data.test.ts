@@ -164,9 +164,12 @@ function fakeIndexedDB(options: {
   blockedNames?: string[];
 }) {
   const deleted: string[] = [];
+  const deletedMarkerDatabases: string[] = [];
   const factory: Record<string, unknown> = {
     deleteDatabase(name: string) {
-      deleted.push(name);
+      (name === "docmost-offline-sync" ? deletedMarkerDatabases : deleted).push(
+        name,
+      );
       const request: Record<string, unknown> = {
         onsuccess: null,
         onerror: null,
@@ -181,7 +184,11 @@ function fakeIndexedDB(options: {
     factory.databases = async () =>
       (options.databases ?? []).map((name) => ({ name, version: 1 }));
   }
-  return { factory: factory as unknown as IDBFactory, deleted };
+  return {
+    factory: factory as unknown as IDBFactory,
+    deleted,
+    deletedMarkerDatabases,
+  };
 }
 
 function fakeCaches(names: string[]) {
@@ -206,20 +213,14 @@ function fakeQueryClient(keys: readonly unknown[][] = []) {
 describe("clearOfflineData", () => {
   let deletePersistedQueryCache: Mock<() => Promise<void>>;
   let stopPersistingQueryCache: Mock<() => void>;
-  let clearPageSyncMarkers: Mock<() => Promise<void>>;
   let clearDirtyPages: Mock<() => Promise<void>>;
-  let clearPageSyncMarkersExcept: Mock<(keep: readonly string[]) => Promise<void>>;
   let clearUploadOutbox: Mock<() => Promise<void>>;
   let forgetOwnerHint: Mock<() => void>;
 
   beforeEach(() => {
     deletePersistedQueryCache = vi.fn<() => Promise<void>>(async () => {});
     stopPersistingQueryCache = vi.fn<() => void>();
-    clearPageSyncMarkers = vi.fn<() => Promise<void>>(async () => {});
     clearDirtyPages = vi.fn<() => Promise<void>>(async () => {});
-    clearPageSyncMarkersExcept = vi.fn<(keep: readonly string[]) => Promise<void>>(
-      async () => {},
-    );
     clearUploadOutbox = vi.fn<() => Promise<void>>(async () => {});
     forgetOwnerHint = vi.fn<() => void>();
   });
@@ -232,9 +233,7 @@ describe("clearOfflineData", () => {
     clearOfflineData({
       deletePersistedQueryCache,
       stopPersistingQueryCache,
-      clearPageSyncMarkers,
       clearDirtyPages,
-      clearPageSyncMarkersExcept,
       clearUploadOutbox,
       forgetOwnerHint,
       ...overrides,
@@ -330,12 +329,21 @@ describe("clearOfflineData", () => {
     expect(queryClient.clear).toHaveBeenCalledOnce();
   });
 
-  it("clears the phase-2 page sync markers", async () => {
-    // Left behind, they would tell the next user of this browser which pages
-    // the previous one was allowed to sync — and hand them an offline editor.
-    await run({ indexedDB: null, caches: null });
+  it("deletes the database of the old per-page sync markers", async () => {
+    // Nothing writes it any more; left behind, it names the pages the previous
+    // user synced.
+    const { factory, deletedMarkerDatabases } = fakeIndexedDB({
+      databases: ["page.keep", "docmost-offline-sync"],
+    });
 
-    expect(clearPageSyncMarkers).toHaveBeenCalledOnce();
+    await run({
+      indexedDB: factory,
+      caches: null,
+      preservePageIds: ["keep"],
+      preserveDirtyPages: true,
+    });
+
+    expect(deletedMarkerDatabases).toEqual(["docmost-offline-sync"]);
   });
 
   it("keeps the page databases named for preservation, and only those", async () => {
@@ -355,23 +363,6 @@ describe("clearOfflineData", () => {
     expect(deleted).toEqual(["page.drop"]);
   });
 
-  it("narrows the sync markers to exactly the preserved pages", async () => {
-    // A marker whose document has just been deleted is the "marker without
-    // content" state the gate refuses to act on; the two move together.
-    const { factory } = fakeIndexedDB({ databases: ["page.keep"] });
-
-    await run({
-      indexedDB: factory,
-      caches: null,
-      preservePageIds: ["keep"],
-      preserveDirtyPages: true,
-    });
-
-    expect(clearPageSyncMarkersExcept).toHaveBeenCalledWith(["keep"]);
-    expect(clearPageSyncMarkers).not.toHaveBeenCalled();
-    expect(clearDirtyPages).not.toHaveBeenCalled();
-  });
-
   it("deletes every page database when nothing is named", async () => {
     // The explicit-logout path, unchanged.
     const { factory, deleted } = fakeIndexedDB({
@@ -381,7 +372,6 @@ describe("clearOfflineData", () => {
     await run({ indexedDB: factory, caches: null });
 
     expect(deleted).toEqual(["page.a", "page.b"]);
-    expect(clearPageSyncMarkers).toHaveBeenCalledOnce();
     expect(clearDirtyPages).toHaveBeenCalledOnce();
   });
 
@@ -432,7 +422,6 @@ describe("clearOfflineData", () => {
 
     expect(forgetOwnerHint).toHaveBeenCalledOnce();
     expect(clearDirtyPages).toHaveBeenCalledOnce();
-    expect(clearPageSyncMarkers).toHaveBeenCalledOnce();
   });
 
   it("still erases the runtime caches and the query cache while preserving", async () => {
@@ -494,7 +483,6 @@ describe("clearOfflineData", () => {
     ).resolves.toBeUndefined();
 
     expect(deletePersistedQueryCache).toHaveBeenCalledOnce();
-    expect(clearPageSyncMarkers).toHaveBeenCalledOnce();
     expect(queryClient.clear).toHaveBeenCalledOnce();
   });
 
@@ -530,36 +518,6 @@ describe("clearOfflineData", () => {
 
     expect(deletePersistedQueryCache).toHaveBeenCalledOnce();
     expect(clearDirtyPages).toHaveBeenCalledOnce();
-    expect(queryClient.clear).toHaveBeenCalledOnce();
-  });
-
-  it("clears the dirty registry even when the sync markers fail", async () => {
-    clearPageSyncMarkers.mockRejectedValue(new Error("blocked"));
-
-    await expect(run({ indexedDB: null, caches: null })).resolves.toBeUndefined();
-
-    expect(clearDirtyPages).toHaveBeenCalledOnce();
-  });
-
-  it("clears the sync markers even when the query cache deletion fails", async () => {
-    deletePersistedQueryCache.mockRejectedValue(new Error("quota"));
-
-    await expect(run({ indexedDB: null, caches: null })).resolves.toBeUndefined();
-
-    expect(clearPageSyncMarkers).toHaveBeenCalledOnce();
-  });
-
-  it("still erases everything else when the sync markers cannot be cleared", async () => {
-    clearPageSyncMarkers.mockRejectedValue(new Error("blocked"));
-    const { storage, deleted } = fakeCaches(["docmost-offline-files-v1"]);
-    const queryClient = fakeQueryClient();
-
-    await expect(
-      run({ indexedDB: null, caches: storage, queryClient }),
-    ).resolves.toBeUndefined();
-
-    expect(deletePersistedQueryCache).toHaveBeenCalledOnce();
-    expect(deleted).toEqual(["docmost-offline-files-v1"]);
     expect(queryClient.clear).toHaveBeenCalledOnce();
   });
 

@@ -4,12 +4,19 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // query client through its default dependencies. Every test below injects its
 // own, so the modules are stubbed to keep the suite about the loop.
 vi.mock("./resync-session", () => ({ openResyncSession: vi.fn() }));
-vi.mock("@/main", () => ({ queryClient: { getQueryData: () => undefined } }));
-vi.mock("@/features/auth/services/auth-service", () => ({
-  getCollabToken: vi.fn(),
+const tokenCache = vi.hoisted(() => new Map<string, unknown>());
+vi.mock("@/main", () => ({
+  queryClient: {
+    getQueriesData: () => [...tokenCache.entries()].map(([k, v]) => [JSON.parse(k), v]),
+    setQueryData: (key: unknown, value: unknown) =>
+      void tokenCache.set(JSON.stringify(key), value),
+  },
 }));
+const authService = vi.hoisted(() => ({ getCollabToken: vi.fn() }));
+vi.mock("@/features/auth/services/auth-service", () => authService);
 
 import {
+  fetchCollabToken,
   isPassIncomplete,
   nextRetryDelayMs,
   RESYNC_IDLE_INTERVAL_MS,
@@ -17,10 +24,11 @@ import {
   runResyncPass,
   createResyncManager,
   type ResyncManagerDeps,
+  type ResyncPassState,
   type ResyncPassSummary,
 } from "./resync-manager";
 import type { DirtyPageRecord } from "./dirty-pages";
-import type { PageResyncOutcome } from "./resync-page";
+import type { PageResyncOutcome, ResyncTarget } from "./resync-page";
 
 const record = (
   pageId: string,
@@ -32,6 +40,8 @@ interface Harness {
   deps: ResyncManagerDeps;
   registry: Map<string, DirtyPageRecord>;
   attempted: string[];
+  targets: ResyncTarget[];
+  resumed: string[];
   published: Array<Record<string, unknown>>;
   timers: Array<{ fn: () => void; ms: number }>;
   /** Publish a change of connectivity, as `reachability.ts` does. */
@@ -47,6 +57,8 @@ function harness(
 ): Harness {
   const registry = new Map(records.map((r) => [r.pageId, r]));
   const attempted: string[] = [];
+  const targets: ResyncTarget[] = [];
+  const resumed: string[] = [];
   const published: Array<Record<string, unknown>> = [];
   const timers: Array<{ fn: () => void; ms: number }> = [];
   const onlineListeners = new Set<() => void>();
@@ -55,13 +67,21 @@ function harness(
     listDirtyPages: async () => [...registry.values()],
     clearDirtyPage: async (pageId) => void registry.delete(pageId),
     markDirtyPageBlocked: async (pageId, reason) => {
-      const existing = registry.get(pageId);
-      if (existing) registry.set(pageId, { ...existing, blocked: { reason, at: 1 } });
+      const existing = registry.get(pageId) ?? {
+        pageId,
+        dirtySince: 1,
+        updatedAt: 1,
+        journal: true as const,
+      };
+      registry.set(pageId, { ...existing, blocked: { reason, at: 1 } });
     },
+    listDraftPages: async () => [],
     getOpenPage: () => null,
-    resyncOnePage: async (pageId) => {
-      attempted.push(pageId);
-      return outcomes[pageId] ?? { status: "synced" };
+    resumeOpenPage: async (pageId) => void resumed.push(pageId),
+    resyncOnePage: async (target) => {
+      attempted.push(target.pageId);
+      targets.push(target);
+      return outcomes[target.pageId] ?? { status: "synced" };
     },
     withLock: async (_name, run) => run(),
     isEnabled: () => true,
@@ -94,6 +114,8 @@ function harness(
     deps,
     registry,
     attempted,
+    targets,
+    resumed,
     published,
     timers,
     announceOnline: () => {
@@ -221,7 +243,7 @@ describe("runResyncPass", () => {
     let online = true;
     const h = harness([record("a", 1), record("b", 2), record("c", 3)], {}, {
       isOnline: () => online,
-      resyncOnePage: async (pageId) => {
+      resyncOnePage: async () => {
         online = false;
         return { status: "synced" };
       },
@@ -232,6 +254,160 @@ describe("runResyncPass", () => {
     expect(summary.synced).toBe(1);
     expect(summary.deferred).toBe(2);
   });
+
+  it("pushes every page whose journal holds drafts, as the verified user", async () => {
+    const draftsListedFor: string[] = [];
+    const h = harness([record("old", 1)], {}, {
+      listDraftPages: async (userId) => {
+        draftsListedFor.push(userId);
+        return ["fresh"];
+      },
+    });
+
+    await runResyncPass("online", h.deps);
+
+    expect(draftsListedFor).toEqual(["user-1"]);
+    expect(h.targets).toEqual([
+      { pageId: "old", userId: "user-1", legacy: true },
+      { pageId: "fresh", userId: "user-1", legacy: false },
+    ]);
+    expect(h.registry.size).toBe(0);
+  });
+
+  it("records a refused journal page as blocked, and keeps it", async () => {
+    const h = harness([], { locked: { status: "blocked", reason: "no-access" } }, {
+      listDraftPages: async () => ["locked"],
+    });
+
+    const summary = await runResyncPass("online", h.deps);
+
+    expect(summary.blocked).toBe(1);
+    expect(h.registry.get("locked")).toMatchObject({
+      journal: true,
+      blocked: { reason: "no-access" },
+    });
+  });
+
+  it("drops a blocked mark once the page's journal holds no drafts", async () => {
+    // The user opened the page and the editor pushed or discarded the drafts.
+    const mark = { ...record("locked", 1, { reason: "not-accepted", at: 1 }), journal: true as const };
+    const h = harness([mark], {}, { listDraftPages: async () => [] });
+
+    await runResyncPass("periodic", h.deps);
+
+    expect(h.attempted).toEqual([]);
+    expect(h.registry.size).toBe(0);
+  });
+
+  it("leaves a page whose drafts a live tab holds deferred", async () => {
+    const h = harness([], { open: { status: "held" } }, {
+      listDraftPages: async () => ["open"],
+    });
+
+    const summary = await runResyncPass("online", h.deps);
+
+    expect(summary.deferred).toBe(1);
+    expect(h.registry.size).toBe(0);
+  });
+
+  it("reads no journal while no user has been settled", async () => {
+    const listDraftPages = vi.fn(async () => ["a"]);
+    const h = harness([], {}, { listDraftPages, currentUserId: () => null });
+
+    await runResyncPass("online", h.deps);
+
+    expect(listDraftPages).not.toHaveBeenCalled();
+    expect(h.attempted).toEqual([]);
+  });
+
+  it("hands drafts back to the editor that opened the page mid-push", async () => {
+    let open: string | null = null;
+    const h = harness([record("a", 1), record("b", 2)], {}, {
+      getOpenPage: () => open,
+      resyncOnePage: async ({ pageId }) => {
+        if (pageId !== "a") return { status: "synced" };
+        open = "a";
+        return { status: "aborted" };
+      },
+    });
+
+    await runResyncPass("online", h.deps);
+
+    expect(h.resumed).toEqual(["a"]);
+  });
+
+  it("scans the journals on boot, reconnect and manual passes, not on the timer", async () => {
+    const listDraftPages = vi.fn(async () => ["pushed", "pending"]);
+    const outcomes: Record<string, PageResyncOutcome> = {
+      pending: { status: "retry", reason: "no-handshake" },
+    };
+    const h = harness([], outcomes, { listDraftPages });
+    const state: ResyncPassState = { scan: null, stopped: () => false };
+
+    await runResyncPass("boot", h.deps, state);
+    expect(h.attempted).toEqual(["pushed", "pending"]);
+
+    h.attempted.length = 0;
+    await runResyncPass("periodic", h.deps, state);
+    expect(listDraftPages).toHaveBeenCalledTimes(1);
+    // The timer retries what the last scan found and has not pushed since.
+    expect(h.attempted).toEqual(["pending"]);
+
+    for (const trigger of ["online", "manual"] as const) {
+      await runResyncPass(trigger, h.deps, state);
+    }
+    expect(listDraftPages).toHaveBeenCalledTimes(3);
+  });
+
+  it("scans on the timer when no scan was made for this user", async () => {
+    const listDraftPages = vi.fn(async () => ["a"]);
+    const h = harness([], {}, { listDraftPages });
+
+    await runResyncPass("periodic", h.deps, {
+      scan: { userId: "someone-else", pages: ["theirs"] },
+      stopped: () => false,
+    });
+
+    expect(listDraftPages).toHaveBeenCalledWith("user-1");
+    expect(h.attempted).toEqual(["a"]);
+  });
+
+  for (const [name, change] of [
+    ["the data stops being provably ours", { offlineDataIsOurs: false }],
+    ["the switch is turned off", { isEnabled: false }],
+    ["the manager is stopped", { stopped: true }],
+    ["the signed-in user changes", { userId: "user-2" }],
+  ] as const) {
+    it(`stops between pages when ${name}`, async () => {
+      const now = { offlineDataIsOurs: true, isEnabled: true, stopped: false, userId: "user-1" };
+      const replayUploads = vi.fn(async () => ({
+        attempted: 0,
+        uploaded: 0,
+        blocked: 0,
+        deferred: 0,
+      }));
+      const h = harness([record("a", 1), record("b", 2)], {}, {
+        offlineDataIsOurs: () => now.offlineDataIsOurs,
+        isEnabled: () => now.isEnabled,
+        currentUserId: () => now.userId,
+        replayUploads,
+        resyncOnePage: async ({ pageId }) => {
+          h.attempted.push(pageId);
+          Object.assign(now, change);
+          return { status: "synced" };
+        },
+      });
+
+      const summary = await runResyncPass("online", h.deps, {
+        scan: null,
+        stopped: () => now.stopped,
+      });
+
+      expect(h.attempted).toEqual(["a"]);
+      expect(summary.deferred).toBe(1);
+      expect(replayUploads).not.toHaveBeenCalled();
+    });
+  }
 
   it("retries blocked entries on a trigger, but not on the periodic timer", async () => {
     const blocked = record("locked", 1, { reason: "not-accepted", at: 1 });
@@ -578,7 +754,7 @@ describe("createResyncManager", () => {
     let inFlight = 0;
     let maxInFlight = 0;
     const h = harness([record("a")], {}, {
-      resyncOnePage: async (pageId) => {
+      resyncOnePage: async () => {
         inFlight += 1;
         maxInFlight = Math.max(maxInFlight, inFlight);
         await gate;
@@ -668,5 +844,46 @@ describe("createResyncManager", () => {
     await Promise.resolve();
 
     expect(h.attempted.length).toBe(before);
+  });
+});
+
+describe("fetchCollabToken", () => {
+  const jwt = (claims: Record<string, unknown>) =>
+    `x.${btoa(JSON.stringify(claims)).replace(/=+$/, "")}.y`;
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+
+  beforeEach(() => {
+    tokenCache.clear();
+    authService.getCollabToken.mockReset();
+  });
+
+  it("reuses a cached token only if it was issued to the journal's user", async () => {
+    const other = jwt({ sub: "user-2", workspaceId: "w", exp });
+    const mine = jwt({ sub: "user-1", workspaceId: "w", exp });
+    tokenCache.set(JSON.stringify(["collab-token", "w", "user-2"]), { token: other });
+    tokenCache.set(JSON.stringify(["collab-token", "w", "user-1"]), { token: mine });
+
+    await expect(fetchCollabToken("user-1")).resolves.toBe(mine);
+    expect(authService.getCollabToken).not.toHaveBeenCalled();
+  });
+
+  it("refuses a fresh token whose subject is another user", async () => {
+    // The session cookie now belongs to someone else: their identity must not
+    // push this user's journal.
+    authService.getCollabToken.mockResolvedValue({
+      token: jwt({ sub: "user-2", workspaceId: "w", exp }),
+    });
+
+    await expect(fetchCollabToken("user-1")).resolves.toBeUndefined();
+  });
+
+  it("stores a fresh token under the editor's key", async () => {
+    const token = jwt({ sub: "user-1", workspaceId: "w", exp });
+    authService.getCollabToken.mockResolvedValue({ token });
+
+    await expect(fetchCollabToken("user-1")).resolves.toBe(token);
+    expect(tokenCache.get(JSON.stringify(["collab-token", "w", "user-1"]))).toEqual({
+      token,
+    });
   });
 });

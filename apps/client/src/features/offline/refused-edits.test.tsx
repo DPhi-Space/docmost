@@ -246,6 +246,21 @@ describe("useRefusedEditsNotice", () => {
     rerender({ doc: null });
     expect(result.current).toBeNull();
   });
+
+  it("registers the editor's cache for drafts background sync releases", async () => {
+    const { resumeOpenPageDrafts } = await import("./open-page-registry");
+    const localDoc = fakeLocalDoc(false);
+    const resumeDrafts = vi.fn(async () => {});
+    Object.assign(localDoc.cache, { resumeDrafts });
+    const { unmount } = mount(localDoc);
+
+    await resumeOpenPageDrafts("page-1");
+    expect(resumeDrafts).toHaveBeenCalledOnce();
+
+    unmount();
+    await resumeOpenPageDrafts("page-1");
+    expect(resumeDrafts).toHaveBeenCalledOnce();
+  });
 });
 
 describe("refused edits export", () => {

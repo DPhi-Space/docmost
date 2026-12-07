@@ -17,16 +17,13 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const syncMarkers = vi.hoisted(() => ({
-  clearPageSyncMarkers: vi.fn(async () => {}),
-  clearPageSyncMarkersExcept: vi.fn(async (_keep: readonly string[]) => {}),
-}));
 const dirtyPages = vi.hoisted(() => ({
   clearDirtyPages: vi.fn(async () => {}),
   listDirtyPages: vi.fn(async () => []),
   clearDirtyPage: vi.fn(async () => {}),
   markDirtyPageBlocked: vi.fn(async () => {}),
   selectPagesToResync: vi.fn(() => []),
+  resyncCandidates: vi.fn(() => ({ pages: [], stale: [] })),
   blockedPages: vi.fn(() => []),
   readOfflineDataOwner: vi.fn(async () => ({ status: "none" }) as const),
   setOfflineDataOwner: vi.fn(async () => true),
@@ -37,7 +34,10 @@ const persistedStore = vi.hoisted(() => ({
   stopPersistingQueryCache: vi.fn(),
 }));
 
-vi.mock("./sync-markers", () => syncMarkers);
+const draftJournals = vi.hoisted(() => ({
+  listPagesWithDrafts: vi.fn(async (_userId: string, _options?: unknown) => [] as string[]),
+}));
+vi.mock("./draft-journals", () => draftJournals);
 vi.mock("./dirty-pages", () => dirtyPages);
 vi.mock("./persisted-store", () => persistedStore);
 vi.mock("./resync-session", () => ({ openResyncSession: vi.fn() }));
@@ -63,6 +63,7 @@ import {
   getOpenPage,
   releaseOpenPage,
   resetOpenPageForTests,
+  resumeOpenPageDrafts,
 } from "./open-page-registry";
 import {
   OFFLINE_EDITING_STORAGE_KEY,
@@ -298,6 +299,21 @@ describe("createDefaultResyncDeps — the manager's real dependencies", () => {
     expect(deps.clearDirtyPage).toBe(dirtyPages.clearDirtyPage);
     expect(deps.markDirtyPageBlocked).toBe(dirtyPages.markDirtyPageBlocked);
   });
+
+  it("lists only the given user's draft journals", async () => {
+    const deps = createDefaultResyncDeps();
+
+    await deps.listDraftPages("user-1");
+
+    expect(draftJournals.listPagesWithDrafts).toHaveBeenCalledWith(
+      "user-1",
+      expect.objectContaining({ knownPageIds: expect.any(Function) }),
+    );
+  });
+
+  it("hands released drafts to the open editor through the registry", () => {
+    expect(createDefaultResyncDeps().resumeOpenPage).toBe(resumeOpenPageDrafts);
+  });
 });
 
 describe("clearOfflineData — the real cleanup calls", () => {
@@ -308,11 +324,10 @@ describe("clearOfflineData — the real cleanup calls", () => {
 
     expect(persistedStore.stopPersistingQueryCache).toHaveBeenCalledOnce();
     expect(persistedStore.deletePersistedQueryCache).toHaveBeenCalledOnce();
-    expect(syncMarkers.clearPageSyncMarkers).toHaveBeenCalledOnce();
     expect(dirtyPages.clearDirtyPages).toHaveBeenCalledOnce();
   });
 
-  it("narrows the marker store instead of clearing it when pages are preserved", async () => {
+  it("keeps the registry when pages are preserved", async () => {
     await clearOfflineData({
       indexedDB: null,
       caches: null,
@@ -320,8 +335,6 @@ describe("clearOfflineData — the real cleanup calls", () => {
       preserveDirtyPages: true,
     });
 
-    expect(syncMarkers.clearPageSyncMarkersExcept).toHaveBeenCalledWith(["p1"]);
-    expect(syncMarkers.clearPageSyncMarkers).not.toHaveBeenCalled();
     expect(dirtyPages.clearDirtyPages).not.toHaveBeenCalled();
   });
 
@@ -335,6 +348,5 @@ describe("clearOfflineData — the real cleanup calls", () => {
     });
 
     expect(dirtyPages.clearDirtyPages).toHaveBeenCalledOnce();
-    expect(syncMarkers.clearPageSyncMarkers).toHaveBeenCalledOnce();
   });
 });

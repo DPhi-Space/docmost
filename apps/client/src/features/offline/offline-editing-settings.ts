@@ -9,8 +9,7 @@
  * turns writes on — see AGENTS.md).
  *
  * With the switch off, every side effect **phases 2 and 3** introduce is
- * skipped: no sync markers or dirty-page records are written, neither of their
- * IndexedDB databases is created, no editor gate is widened, no banner renders,
+ * skipped: no dirty-page records are written, no editor gate is widened, no banner renders,
  * no background sync loop or `online` listener exists, and the title editor
  * behaves exactly as it does on the base release.
  *

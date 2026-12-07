@@ -4,22 +4,28 @@ import {
   type ResyncPageDeps,
   type ResyncSession,
   type ResyncSessionSample,
+  type ResyncTarget,
 } from "./resync-page";
 
+const TARGET: ResyncTarget = { pageId: "page-1", userId: "user-1", legacy: false };
+
 const HEALTHY: ResyncSessionSample = {
-  localSynced: true,
   connected: true,
   synced: true,
-  unsyncedChanges: 0,
+  settled: true,
+  pending: false,
+  readOnly: false,
+  refused: false,
   authenticationFailed: false,
+  storageFailed: false,
 };
 
 const DISCONNECTED: ResyncSessionSample = {
-  localSynced: true,
+  ...HEALTHY,
   connected: false,
   synced: false,
-  unsyncedChanges: 3,
-  authenticationFailed: false,
+  settled: false,
+  pending: true,
 };
 
 /**
@@ -29,12 +35,14 @@ const DISCONNECTED: ResyncSessionSample = {
 function harness(
   samples: ResyncSessionSample[],
   overrides: Partial<ResyncPageDeps> = {},
+  journalHasDrafts = false,
 ) {
   let index = 0;
   let clock = 0;
   const destroy = vi.fn();
   const session: ResyncSession = {
     sample: () => samples[Math.min(index++, samples.length - 1)],
+    journalHasDrafts: async () => journalHasDrafts,
     destroy,
   };
   const deps: ResyncPageDeps = {
@@ -54,88 +62,90 @@ function harness(
 }
 
 describe("resyncPage", () => {
-  it("reports success once the handshake completed and the counter drained", async () => {
-    const { deps } = harness([DISCONNECTED, DISCONNECTED, HEALTHY]);
+  it("reports success once every draft was acknowledged and the journal is empty", async () => {
+    const { deps } = harness([DISCONNECTED, { ...HEALTHY, pending: true }, HEALTHY]);
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
-      status: "synced",
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({ status: "synced" });
+  });
+
+  it("asks for a token for the journal's user", async () => {
+    const { deps } = harness([HEALTHY]);
+
+    await resyncPage(TARGET, deps);
+
+    expect(deps.getToken).toHaveBeenCalledWith("user-1");
+    expect(deps.openSession).toHaveBeenCalledWith(TARGET, "token");
+  });
+
+  it("does not call it success before adopted drafts have been replayed", async () => {
+    // Held to the timeout: a handshake that completes before the authenticated
+    // replay has run would read "nothing pending" with drafts still on disk.
+    const { deps } = harness([{ ...HEALTHY, settled: false }]);
+
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
+      status: "retry",
+      reason: "no-ack",
     });
   });
 
-  it("does not call it success while the stored document is still replaying", async () => {
-    // A zero counter before y-indexeddb has finished only means there was
-    // nothing to send yet — the offline edit has not even reached the doc.
-    //
-    // Held to the *timeout*, not to a later success: an earlier version of this
-    // case scripted a healthy sample at the end, so it passed with the
-    // `localSynced` guard deleted. The whole point is that a replay which never
-    // completes is never reported as pushed.
-    const { deps } = harness([{ ...HEALTHY, localSynced: false }]);
+  it("reports held when the journal still holds drafts this session could not claim", async () => {
+    const { deps } = harness([HEALTHY], {}, true);
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({ status: "held" });
+  });
+
+  it("reports blocked on a read-only authentication", async () => {
+    const { deps } = harness([{ ...DISCONNECTED, connected: true, readOnly: true }]);
+
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
       status: "blocked",
       reason: "not-accepted",
     });
   });
 
-  it("succeeds once the replay finishes, on the very next sample", async () => {
-    const { deps } = harness([
-      { ...HEALTHY, localSynced: false },
-      { ...HEALTHY, localSynced: false },
-      HEALTHY,
-    ]);
+  it("reports blocked when the server refuses a write", async () => {
+    const { deps } = harness([{ ...HEALTHY, pending: true, refused: true }]);
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
-      status: "synced",
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
+      status: "blocked",
+      reason: "not-accepted",
     });
   });
 
-  it("reports blocked when a completed handshake never acknowledges the writes", async () => {
-    // The read-only signature: connected, synced, counter pinned above zero.
-    const { deps } = harness([{ ...HEALTHY, unsyncedChanges: 2 }]);
+  it("reports retry — not blocked — when a live connection never acknowledges", async () => {
+    // The server answers every write explicitly; silence is not a refusal.
+    const { deps } = harness([{ ...HEALTHY, pending: true }]);
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
-      status: "blocked",
-      reason: "not-accepted",
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
+      status: "retry",
+      reason: "no-ack",
     });
   });
 
   it("reports retry — not blocked — when the handshake never happened", async () => {
-    // A network that died mid-pass must never be shown to the user as a page
-    // that could not sync.
     const { deps } = harness([DISCONNECTED]);
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
       status: "retry",
       reason: "no-handshake",
     });
   });
 
   it("reports retry — not blocked — when the connection died after the handshake", async () => {
-    // The handshake latched, then the socket dropped and never came back. The
-    // server refused nothing; telling the user "the page may be locked, or your
-    // access may have changed" would send them hunting for a permissions
-    // problem that does not exist.
-    const { deps } = harness([{ ...HEALTHY, unsyncedChanges: 2 }, DISCONNECTED]);
+    const { deps } = harness([{ ...HEALTHY, pending: true }, DISCONNECTED]);
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
       status: "retry",
       reason: "connection-lost",
     });
   });
 
-  it("reports retry when the socket reconnected at the deadline but has not re-synced", async () => {
-    // Connected again, handshake still pending: the current connection has not
-    // answered, so a pinned counter says nothing about refusal yet.
-    const { deps } = harness([
-      { ...HEALTHY, unsyncedChanges: 2 },
-      DISCONNECTED,
-      { ...HEALTHY, synced: false, unsyncedChanges: 2 },
-    ]);
+  it("reports retry when the draft cache cannot write", async () => {
+    const { deps } = harness([{ ...HEALTHY, pending: true, storageFailed: true }]);
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
       status: "retry",
-      reason: "connection-lost",
+      reason: "session-failed",
     });
   });
 
@@ -144,7 +154,7 @@ describe("resyncPage", () => {
       isTokenExpired: () => false,
     });
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
       status: "blocked",
       reason: "no-access",
     });
@@ -155,7 +165,7 @@ describe("resyncPage", () => {
       isTokenExpired: () => true,
     });
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
       status: "retry",
       reason: "no-token",
     });
@@ -166,11 +176,10 @@ describe("resyncPage", () => {
       getToken: async () => undefined,
     });
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
       status: "retry",
       reason: "no-token",
     });
-    // No session was opened, so nothing to tear down.
     expect(destroy).not.toHaveBeenCalled();
     expect(deps.openSession).not.toHaveBeenCalled();
   });
@@ -178,14 +187,27 @@ describe("resyncPage", () => {
   it("retries when the session cannot be constructed", async () => {
     const { deps } = harness([HEALTHY], {
       openSession: async () => {
-        throw new Error("no websocket");
+        throw new Error("no journal");
       },
     });
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({
       status: "retry",
       reason: "session-failed",
     });
+  });
+
+  it("stands down when the session refused to open because the editor took the page", async () => {
+    let editorOpen = false;
+    const { deps } = harness([HEALTHY], {
+      shouldAbort: () => editorOpen,
+      openSession: async () => {
+        editorOpen = true;
+        throw new Error("aborted");
+      },
+    });
+
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({ status: "aborted" });
   });
 
   it("stands down before opening anything when the editor already owns the page", async () => {
@@ -193,9 +215,7 @@ describe("resyncPage", () => {
       shouldAbort: () => true,
     });
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
-      status: "aborted",
-    });
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({ status: "aborted" });
     expect(deps.openSession).not.toHaveBeenCalled();
     expect(destroy).not.toHaveBeenCalled();
   });
@@ -206,22 +226,20 @@ describe("resyncPage", () => {
       shouldAbort: () => polls++ > 1,
     });
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
-      status: "aborted",
-    });
-    // The session is still torn down — that is the point of aborting.
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({ status: "aborted" });
     expect(destroy).toHaveBeenCalledOnce();
   });
 
   it("destroys the session on every terminating path", async () => {
     for (const samples of [
       [HEALTHY],
-      [{ ...HEALTHY, unsyncedChanges: 1 }],
+      [{ ...HEALTHY, pending: true }],
+      [{ ...HEALTHY, readOnly: true }],
       [DISCONNECTED],
       [{ ...DISCONNECTED, authenticationFailed: true }],
     ]) {
       const { deps, destroy } = harness(samples);
-      await resyncPage("page-1", deps);
+      await resyncPage(TARGET, deps);
       expect(destroy).toHaveBeenCalledOnce();
     }
   });
@@ -232,8 +250,6 @@ describe("resyncPage", () => {
       throw new Error("already closed");
     };
 
-    await expect(resyncPage("page-1", deps)).resolves.toEqual({
-      status: "synced",
-    });
+    await expect(resyncPage(TARGET, deps)).resolves.toEqual({ status: "synced" });
   });
 });

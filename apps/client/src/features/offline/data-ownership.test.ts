@@ -56,8 +56,6 @@ function realClear(indexedDB: IDBFactory) {
       caches: null,
       deletePersistedQueryCache: async () => {},
       stopPersistingQueryCache: () => {},
-      clearPageSyncMarkers: async () => {},
-      clearPageSyncMarkersExcept: async () => {},
       clearDirtyPages: async () => {},
       clearUploadOutbox: async () => {},
       forgetOwnerHint: () => {},

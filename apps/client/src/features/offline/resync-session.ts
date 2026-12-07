@@ -1,205 +1,215 @@
 /**
- * A short-lived collaboration session for a page nobody is looking at.
+ * A short-lived collaboration session that pushes one page's draft journal
+ * while nobody is looking at the page.
  *
- * This is the only file in phase 3 that constructs Yjs and Hocuspocus objects.
- * It uses the same pieces as the editor — a `page.<pageId>` document, its
- * y-indexeddb database and a `HocuspocusProvider` attached to an external
- * socket — but deliberately **not** the editor's shared socket
- * (`features/editor/collab-socket.ts`). That socket belongs to the editor:
- * it is refcounted by mounted editors and closed 5 s after the last one goes,
- * so a background push would either have to hold it open or race its release;
- * tearing the session down would have to avoid `disconnect()`/`destroy()` on a
- * connection the user's editor is using; and Hocuspocus 4 throws from
- * `attach()` when a socket already carries an authenticated provider for the
- * same document name — which is exactly the moment the user navigates into the
- * page being pushed, before the manager's next poll notices the claim. A
- * private socket per session costs one extra WebSocket while a page is pushed
- * and avoids all three.
+ * It is wired exactly as `page-editor.tsx` wires its room, so the confirmation
+ * bookkeeping stays upstream's: a `PageDraftCache` for the verified user,
+ * a `PageCollabSocket` that reports every outgoing SyncStep2/Update to the
+ * cache (`bindRoom`), and the provider events forwarded to `authenticated`,
+ * `disconnected` and `incoming`. Drafts are therefore removed only when the
+ * server acknowledges them. What differs from the editor:
  *
- * Construction order is `Y.Doc` → `IndexeddbPersistence` →
- * `HocuspocusProviderWebsocket` → `HocuspocusProvider` → `attach()`; teardown is
- * socket, provider, persistence, then `ydoc.destroy()`, which the editor has no
- * need for — its document dies with the provider — whereas a background loop
- * that opens one per page per pass would accumulate them for the life of the
- * tab. It runs last, after `local.destroy()` has already removed its own
- * `doc.on("destroy")` handler, so nothing is torn down twice.
- *
- * Nothing here reads or writes the document's content. The offline edits are
- * pushed by the sync protocol itself: the client answers the server's SyncStep1
- * with a SyncStep2 carrying everything the server lacks. That is the same
- * mechanism that pushes them today when the user re-opens the page — this file
- * only removes the requirement that they do.
- *
- * ## Why the constructors are injectable
- *
- * They are reached through a `ResyncSessionDeps` bundle whose default is the
- * four real classes, so the production path is unchanged. The point is that
- * this file was the riskiest on the branch and had **no coverage at all**: a
- * WebSocket and an IndexedDB connection cannot be had in jsdom, so the only way
- * to pin the ordering, the teardown and the sample mapping — which is where the
- * risk actually lives — is to be able to stand in for them.
+ * - **A private socket**, not the editor's shared one: that one is refcounted
+ *   by mounted editors, and Hocuspocus throws from `attach()` when a socket
+ *   already carries an authenticated provider for the same document name.
+ * - **Nothing is published on a read-only connection** (`canPublish` follows
+ *   the authorized scope), and a `SyncStatus(false)` is recorded, never
+ *   answered with `discard()`: refused drafts stay in the journal.
+ * - **Drafts owned by a live tab are left alone.** `PageDraftCache` adopts
+ *   another owner's drafts only through that owner's Web Lock, which a tab
+ *   holds for as long as its editor has the page open.
+ * - **No awareness**, so the push shows no presence to other users.
  */
 
 import {
   HocuspocusProvider,
-  HocuspocusProviderWebsocket,
+  MessageType,
   WebSocketStatus,
-  type onStatusParameters,
 } from "@hocuspocus/provider";
-import { IndexeddbPersistence } from "y-indexeddb";
 import * as Y from "yjs";
 import { getCollaborationUrl } from "@/lib/config";
-import type { ResyncSession } from "./resync-page";
+import { PageCollabSocket } from "@/features/editor/collab-socket";
+import { PageDraftCache } from "@/features/editor/hooks/page-draft-cache";
+import {
+  draftJournalName,
+  journalHasDrafts,
+  readLegacyDocument,
+} from "./draft-journals";
+import type { ResyncSession, ResyncTarget } from "./resync-page";
 
-/** The editor's room name for the page; also the y-indexeddb database name. */
-export function pageDocumentName(pageId: string): string {
-  return `page.${pageId}`;
+const RESTORE_TIMEOUT_MS = 10_000;
+const LEGACY_MIGRATION = Symbol("legacy page document");
+
+export interface ResyncSessionOptions {
+  url?: string;
+  WebSocketPolyfill?: unknown;
+  restoreTimeoutMs?: number;
+  /**
+   * The editor has taken the page. Checked before the journal is opened and
+   * before connecting, so the session holds the journal's draft locks as
+   * briefly as possible.
+   */
+  shouldAbort?: () => boolean;
 }
 
-/** The Yjs document, as this file uses it: created, passed along, destroyed. */
-export interface SessionDoc {
-  destroy(): void;
-}
+class SessionAborted extends Error {}
 
-export interface SessionPersistence {
-  /** y-indexeddb sets this once the stored document has been replayed. */
-  readonly synced: boolean;
-  on(event: "synced", handler: () => void): void;
-  destroy(): void;
-}
-
-export interface SessionSocket {
-  destroy(): void;
-}
-
-export interface SessionProvider {
-  readonly synced: boolean;
-  readonly unsyncedChanges: number;
-  attach(): void;
-  destroy(): void;
-}
-
-export interface SessionProviderConfig {
-  websocketProvider: SessionSocket;
-  name: string;
-  document: SessionDoc;
-  token: string;
-  onStatus(event: { status: string }): void;
-  onAuthenticationFailed(): void;
-}
-
-export interface ResyncSessionDeps {
-  createDoc(): SessionDoc;
-  createPersistence(name: string, doc: SessionDoc): SessionPersistence;
-  createSocket(url: string): SessionSocket;
-  createProvider(config: SessionProviderConfig): SessionProvider;
-  collaborationUrl(): string;
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Draft journal did not open in time")),
+      ms,
+    );
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 /**
- * The real classes.
- * The casts are at the boundary only: the structural interfaces above describe
- * a subset of each class, and every object handed across is the genuine one.
- */
-export const realSessionDeps: ResyncSessionDeps = {
-  createDoc: () => new Y.Doc(),
-  createPersistence: (name, doc) =>
-    new IndexeddbPersistence(name, doc as Y.Doc),
-  createSocket: (url) => new HocuspocusProviderWebsocket({ url }),
-  createProvider: (config) =>
-    new HocuspocusProvider({
-      websocketProvider: config.websocketProvider as HocuspocusProviderWebsocket,
-      name: config.name,
-      document: config.document as Y.Doc,
-      token: config.token,
-      onStatus: (event: onStatusParameters) =>
-        config.onStatus({ status: event.status }),
-      onAuthenticationFailed: config.onAuthenticationFailed,
-    }),
-  collaborationUrl: getCollaborationUrl,
-};
-
-/**
- * Open a session for `pageId`, authenticated with `token`.
+ * Open a session for the target's journal, authenticated with `token`.
  *
- * Rejects only if construction itself fails (a browser with no IndexedDB, a
- * malformed collaboration URL); a session that simply cannot reach the server
- * resolves normally and reports it through `sample()`, because "unreachable"
- * is a retry and "unopenable" is not something a retry would fix any faster.
+ * Rejects only if the journal cannot be opened; a session that cannot reach
+ * the server resolves normally and reports it through `sample()`.
  */
 export async function openResyncSession(
-  pageId: string,
+  target: ResyncTarget,
   token: string,
-  deps: ResyncSessionDeps = realSessionDeps,
+  options: ResyncSessionOptions = {},
 ): Promise<ResyncSession> {
-  const documentName = pageDocumentName(pageId);
-  const ydoc = deps.createDoc();
+  const { pageId, userId } = target;
+  let storageFailed = false;
+  const cache = new PageDraftCache(pageId, userId, () => {
+    storageFailed = true;
+  });
+  let socket: PageCollabSocket | undefined;
+  let provider: HocuspocusProvider | undefined;
+  let unbind: (() => void) | undefined;
 
-  let local: SessionPersistence | undefined;
-  let socket: SessionSocket | undefined;
-  let remote: SessionProvider | undefined;
+  // Each step runs even if an earlier one throws: a private socket left alive
+  // would keep reconnecting, and an open cache would keep its draft locks.
+  const destroy = () => {
+    const steps = [
+      () => unbind?.(),
+      () => provider?.destroy(),
+      () => socket?.destroy(),
+      () => cache.close(),
+      () => cache.ydoc.destroy(),
+    ];
+    let failure: unknown;
+    for (const step of steps) {
+      try {
+        step();
+      } catch (error) {
+        failure ??= error;
+      }
+    }
+    if (failure !== undefined) throw failure;
+  };
+  const abortIfTaken = () => {
+    if (options.shouldAbort?.()) throw new SessionAborted();
+  };
 
   try {
-    let localSynced = false;
+    abortIfTaken();
+    await withTimeout(
+      cache.restore(),
+      options.restoreTimeoutMs ?? RESTORE_TIMEOUT_MS,
+    );
+    if (target.legacy) {
+      // Applied as a local edit, so the cache journals whatever the legacy
+      // document holds beyond the journal as a draft of this session.
+      const legacy = await readLegacyDocument(pageId);
+      if (legacy) Y.applyUpdate(cache.ydoc, legacy, LEGACY_MIGRATION);
+    }
+    abortIfTaken();
+
     let connected = false;
+    let writable = false;
+    let readOnly = false;
+    let refused = false;
     let authenticationFailed = false;
+    let settled = false;
+    let authentications = 0;
 
-    local = deps.createPersistence(documentName, ydoc);
-    local.on("synced", () => {
-      localSynced = true;
+    socket = new PageCollabSocket({
+      url: options.url ?? getCollaborationUrl(),
+      WebSocketPolyfill: options.WebSocketPolyfill,
     });
-
-    socket = deps.createSocket(deps.collaborationUrl());
-
-    remote = deps.createProvider({
+    provider = new HocuspocusProvider({
       websocketProvider: socket,
-      name: documentName,
-      document: ydoc,
+      name: `page.${pageId}`,
+      document: cache.ydoc,
       token,
-      onStatus: (event) => {
-        connected = event.status === WebSocketStatus.Connected;
+      awareness: null,
+      onStatus: ({ status }) => {
+        connected = status === WebSocketStatus.Connected;
       },
-      // No refetch-and-reconnect dance here, unlike the editor's handler: the
-      // manager holds one token for the whole pass and a failure is answered
-      // by `resync-page.ts`, which can tell "the token is stale" from "this
-      // page is gone" and either retries the whole page later or reports it.
+      onAuthenticated: ({ scope }) => {
+        const attempt = ++authentications;
+        writable = scope === "read-write";
+        readOnly = !writable;
+        settled = false;
+        cache.authenticated(writable).then(
+          () => {
+            if (attempt === authentications) settled = true;
+          },
+          () => {
+            storageFailed = true;
+          },
+        );
+      },
       onAuthenticationFailed: () => {
         authenticationFailed = true;
       },
+      onDisconnect: () => {
+        writable = false;
+        settled = false;
+        cache.disconnected();
+      },
+      onMessage: ({ message }) => {
+        message.readVarString();
+        const type = message.readVarUint();
+        if (type !== MessageType.SyncStatus || message.readVarUint() !== 0) {
+          cache.incoming(message, type);
+          return;
+        }
+        refused = true;
+        // Drop the outstanding packets, so no later SyncStatus(1) can be
+        // matched to the refused one and confirm its drafts.
+        writable = false;
+        cache.disconnected();
+      },
     });
+    unbind = socket.bindRoom(provider, () => writable, cache);
+    provider.attach();
 
-    // A provider given an external socket does not attach itself (the editor's
-    // `HocuspocusRoom` does the same in an effect), so nothing syncs until this.
-    remote.attach();
-
-    const provider = remote;
-    const persistence = local;
-    const websocket = socket;
-
+    const live = provider;
     return {
       sample: () => ({
-        // Either signal will do: the event may have fired before this closure
-        // existed, in which case the flag on the instance is the record of it.
-        localSynced: localSynced || persistence.synced,
         connected,
-        synced: provider.synced,
-        unsyncedChanges: provider.unsyncedChanges,
+        synced: live.synced,
+        settled,
+        pending: cache.hasPending,
+        readOnly,
+        refused,
         authenticationFailed,
+        storageFailed,
       }),
-      destroy: () => {
-        websocket.destroy();
-        provider.destroy();
-        persistence.destroy();
-        ydoc.destroy();
-      },
+      journalHasDrafts: () =>
+        journalHasDrafts(draftJournalName(pageId, userId)),
+      destroy,
     };
   } catch (error) {
-    // Partial construction must not leak a socket or an open database.
     try {
-      socket?.destroy();
-      remote?.destroy();
-      local?.destroy();
-      ydoc.destroy();
+      destroy();
     } catch {
       /* nothing useful left to do */
     }

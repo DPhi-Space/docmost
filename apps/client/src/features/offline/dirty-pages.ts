@@ -1,30 +1,26 @@
 /**
- * "Which pages hold edits this browser has not managed to push yet?"
+ * The fork's record of pages background sync has to report on.
  *
- * Phase 2 made a previously-synced page editable with no connection; the edit
- * lands in that page's IndexedDB draft database and is pushed the next time
- * *that page* is opened. Phase 3 removes the "next time that page is
- * opened" clause, and this store is the list it works from.
- *
- * Nothing in the editor writes or drains records any more (upstream's
- * `PageDraftCache` journals offline edits); the resync manager
- * (`resync-manager.ts`) still processes existing ones.
+ * Which pages hold unpushed edits is read from upstream's draft journals
+ * (`draft-journals.ts`); this store keeps what the journals cannot: which pages
+ * the server refused (with the reason, and enough to link to them), and entries
+ * written before the journals existed, whose edits live in the legacy
+ * `page.<pageId>` y-indexeddb database. It also carries the owner stamp
+ * (`OFFLINE_DATA_OWNER_RECORD_KEY`).
  *
  * ## Two things this store deliberately does
  *
  * 1. **It never forgets an entry it could not push.** A page the server refuses
  *    (locked, trashed, access revoked) is *marked* `blocked` with a reason and
- *    kept, so the UI can list it and the user can act. Dropping it would throw
- *    away the only pointer to work that exists solely on this device.
+ *    kept, so the UI can list it and the user can act.
  * 2. **It carries enough to render a link without the query cache.** The
  *    blocked list has to be usable in a session where the React Query cache has
- *    been cleared or has evicted the page, so the record keeps the slug, title
- *    and space slug captured at the moment the edit was made.
+ *    been cleared or has evicted the page.
  *
- * A separate IndexedDB **database**, for the same reason `sync-markers.ts` uses
- * one: idb-keyval's `createStore` opens at version 1 and creates its store in
- * the upgrade callback, so a second store name against an existing database
- * never runs the upgrade and every transaction then fails with `NotFoundError`.
+ * A separate IndexedDB **database**: idb-keyval's `createStore` opens at
+ * version 1 and creates its store in the upgrade callback, so a second store
+ * name against an existing database never runs the upgrade and every
+ * transaction then fails with `NotFoundError`.
  *
  * Cleared on logout by `clearOfflineData()`.
  */
@@ -73,6 +69,11 @@ export interface DirtyPageRecord {
   /** Set once a resync attempt concluded the server will not take the edits. */
   blocked?: { reason: BlockedReason; at: number };
   link?: DirtyPageLink;
+  /**
+   * The edits are in upstream's draft journal. Absent on entries written
+   * before the journals, whose edits are in the legacy `page.<pageId>` database.
+   */
+  journal?: true;
 }
 
 /**
@@ -88,10 +89,10 @@ export interface DirtyPageBackend {
 }
 
 /**
- * Resolved lazily and always inside a `try`, for the reason spelled out in
- * `sync-markers.ts`: `createStore` opens an IndexedDB connection as a side
- * effect, so at module scope it would create the database in sessions that
- * never turn offline editing on and would throw on import under jsdom.
+ * Resolved lazily and always inside a `try`: `createStore` opens an IndexedDB
+ * connection as a side effect, so at module scope it would create the database
+ * in sessions that never turn offline editing on and would throw on import
+ * under jsdom.
  */
 let store: UseStore | undefined;
 function defaultBackend(): DirtyPageBackend {
@@ -104,45 +105,6 @@ function defaultBackend(): DirtyPageBackend {
     entries: () => entries<string, DirtyPageRecord>(s),
     clear: () => clear(s),
   };
-}
-
-/**
- * Record that `pageId` holds an edit this browser has not pushed.
- *
- * Merging rather than replacing: `dirtySince` is preserved so the UI can order
- * by age, and an existing `blocked` mark **survives a further edit**. The mark
- * describes the server's last answer, and typing more does not make a locked
- * page writable; it is cleared only by a successful push, or by a retry pass
- * that gets a different answer.
- *
- * Best effort — a rejected write (quota, private mode) leaves the edit exactly
- * where it already is, in the page's own y-indexeddb database, recoverable by
- * opening the page.
- */
-export async function recordDirtyPage(
-  pageId: string,
-  link?: DirtyPageLink,
-  backend?: DirtyPageBackend,
-  now: number = Date.now(),
-): Promise<boolean> {
-  try {
-    const store = backend ?? defaultBackend();
-    const existing = await store.get(pageId);
-    await store.set(pageId, {
-      ...existing,
-      pageId,
-      dirtySince: existing?.dirtySince ?? now,
-      updatedAt: now,
-      // A later edit may know more about the page than the first one did.
-      link: link ?? existing?.link,
-    });
-    return true;
-  } catch {
-    // Reported rather than swallowed: a page that could not be registered is a
-    // page a later session-expiry will not know to preserve, so the caller gets
-    // the chance to say so out loud.
-    return false;
-  }
 }
 
 /** Forget a page whose edits the server has acknowledged. */
@@ -158,22 +120,28 @@ export async function clearDirtyPage(
 }
 
 /**
- * Mark an entry as one the server would not take, **keeping it**.
+ * Mark a page as one the server would not take, **keeping it**.
  *
- * No-ops if the entry has since been removed, so a push that succeeded in
- * another tab between the attempt and its verdict cannot resurrect it.
+ * Creates the entry when there is none: a page whose edits are in the draft
+ * journal has no entry until it is refused. A mark left behind by a push that
+ * succeeded elsewhere is dropped by the next pass, which finds no drafts.
  */
 export async function markDirtyPageBlocked(
   pageId: string,
   reason: BlockedReason,
+  link?: DirtyPageLink,
   backend?: DirtyPageBackend,
   now: number = Date.now(),
 ): Promise<void> {
   try {
     const store = backend ?? defaultBackend();
     const existing = await store.get(pageId);
-    if (!existing) return;
-    await store.set(pageId, { ...existing, blocked: { reason, at: now } });
+    await store.set(pageId, {
+      ...(existing ?? { pageId, dirtySince: now, journal: true as const }),
+      updatedAt: now,
+      blocked: { reason, at: now },
+      link: link ?? existing?.link,
+    });
   } catch {
     // The entry stays un-marked and is retried on the next pass.
   }
@@ -308,8 +276,7 @@ function isDirtyPageRecord(value: unknown): value is DirtyPageRecord {
 /**
  * Drop every entry, leaving the database shell in place.
  *
- * Same reasoning as `clearPageSyncMarkers`: idb-keyval holds its connection
- * open with no `versionchange` handler, so `deleteDatabase` parks as `blocked`
+ * idb-keyval holds its connection open with no `versionchange` handler, so `deleteDatabase` parks as `blocked`
  * and then blocks every later `open` of that name for the life of the document.
  */
 export async function clearDirtyPages(
@@ -362,4 +329,31 @@ export function blockedPages(
   return records
     .filter((record) => record.blocked)
     .sort((a, b) => (a.dirtySince ?? 0) - (b.dirtySince ?? 0));
+}
+
+/**
+ * The pages a pass considers: every page whose draft journal holds drafts,
+ * plus the registry's entries. A journal-backed entry whose journal no longer
+ * holds drafts is `stale` (an editor pushed or discarded them) and should be
+ * dropped. `journalPages` null means the journals could not be listed: nothing
+ * is stale and only the registry is considered.
+ */
+export function resyncCandidates(
+  records: readonly DirtyPageRecord[],
+  journalPages: readonly string[] | null,
+  now: number,
+): { pages: DirtyPageRecord[]; stale: string[] } {
+  const withDrafts = new Set(journalPages ?? []);
+  const stale = journalPages
+    ? records
+        .filter((record) => record.journal && !withDrafts.has(record.pageId))
+        .map((record) => record.pageId)
+    : [];
+  const pages = records.filter((record) => !stale.includes(record.pageId));
+  const known = new Set(pages.map((record) => record.pageId));
+  for (const pageId of withDrafts) {
+    if (!known.has(pageId))
+      pages.push({ pageId, dirtySince: now, updatedAt: now, journal: true });
+  }
+  return { pages, stale };
 }

@@ -1,9 +1,11 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   claimOpenPage,
   getOpenPage,
+  registerOpenPageDrafts,
   releaseOpenPage,
   resetOpenPageForTests,
+  resumeOpenPageDrafts,
   subscribeOpenPage,
 } from "./open-page-registry";
 
@@ -77,5 +79,43 @@ describe("open page registry", () => {
     claimOpenPage("page-1");
 
     expect(seen).toEqual([]);
+  });
+});
+
+describe("open page drafts", () => {
+  beforeEach(resetOpenPageForTests);
+
+  it("resumes only the cache registered for that page", async () => {
+    const one = { resumeDrafts: vi.fn(async () => {}) };
+    const two = { resumeDrafts: vi.fn(async () => {}) };
+    registerOpenPageDrafts("page-1", one);
+    registerOpenPageDrafts("page-2", two);
+
+    await resumeOpenPageDrafts("page-1");
+
+    expect(one.resumeDrafts).toHaveBeenCalledOnce();
+    expect(two.resumeDrafts).not.toHaveBeenCalled();
+  });
+
+  it("does not let a stale unregister remove a newer cache", async () => {
+    const old = { resumeDrafts: vi.fn(async () => {}) };
+    const current = { resumeDrafts: vi.fn(async () => {}) };
+    const unregisterOld = registerOpenPageDrafts("page-1", old);
+    registerOpenPageDrafts("page-1", current);
+    unregisterOld();
+
+    await resumeOpenPageDrafts("page-1");
+
+    expect(current.resumeDrafts).toHaveBeenCalledOnce();
+  });
+
+  it("never rejects when the editor's cache fails", async () => {
+    registerOpenPageDrafts("page-1", {
+      resumeDrafts: async () => {
+        throw new Error("storage");
+      },
+    });
+
+    await expect(resumeOpenPageDrafts("page-1")).resolves.toBeUndefined();
   });
 });

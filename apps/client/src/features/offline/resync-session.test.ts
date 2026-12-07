@@ -1,333 +1,549 @@
 /**
- * The provider lifecycle, pinned.
- *
- * `resync-session.ts` is the file on this branch closest to the code the fork's
- * v0.95.0 pin exists to protect, and it had no coverage: jsdom has neither a
- * WebSocket server nor IndexedDB. What can be checked without either is exactly
- * what makes it risky — the **order** things are built and torn down, and the
- * mapping from four independent signals onto one sample — so the constructors
- * are injected and those are what these tests assert.
+ * Background push of upstream's draft journal, end to end in the client: the
+ * real `PageDraftCache`, `PageCollabSocket` and `HocuspocusProvider` over a
+ * fake WebSocket that answers like the Hocuspocus server does (auth scope,
+ * SyncStep2 + SyncStep1, one SyncStatus per received write).
  */
 
-import { describe, expect, it, vi } from "vitest";
+import "fake-indexeddb/auto";
 import {
-  openResyncSession,
-  pageDocumentName,
-  realSessionDeps,
-  type ResyncSessionDeps,
-  type SessionProviderConfig,
-} from "./resync-session";
+  HocuspocusProvider,
+  MessageType,
+  type onMessageParameters,
+} from "@hocuspocus/provider";
+import { IndexeddbPersistence } from "y-indexeddb";
+import * as decoding from "lib0/decoding";
+import * as encoding from "lib0/encoding";
+import {
+  messageYjsSyncStep1,
+  messageYjsSyncStep2,
+  messageYjsUpdate,
+} from "y-protocols/sync";
+import * as Y from "yjs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PageDraftCache } from "@/features/editor/hooks/page-draft-cache";
+import {
+  draftJournalName,
+  journalHasDrafts,
+  listPagesWithDrafts,
+} from "./draft-journals";
+import { openResyncSession } from "./resync-session";
+import {
+  registerOpenPageDrafts,
+  resetOpenPageForTests,
+  resumeOpenPageDrafts,
+} from "./open-page-registry";
+import { resyncPage, type ResyncTarget } from "./resync-page";
 
-interface Recorder {
-  deps: ResyncSessionDeps;
-  events: string[];
-  provider: { synced: boolean; unsyncedChanges: number };
-  persistence: { synced: boolean };
-  config: SessionProviderConfig | null;
-  fireLocalSynced: () => void;
-  fireStatus: (status: string) => void;
-  fireAuthFailure: () => void;
+vi.mock("@/lib/config", () => ({ getCollaborationUrl: () => "ws://collab" }));
+
+const USER = "user-1";
+const editorOrigin = { key: "y-sync$" };
+const sleep = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+type Scope = "read-write" | "readonly" | "denied";
+
+const server = {
+  doc: new Y.Doc(),
+  scope: "read-write" as Scope,
+  refuseWrites: false,
+  /** After refusing a write, also send a stray SyncStatus(1). */
+  ackAfterRefusal: false,
+  accepting: true,
+  /** Non-empty SyncStep2/Update payloads the server received. */
+  writes: [] as Uint8Array[],
+};
+
+const webSockets: FakeWebSocket[] = [];
+
+class FakeWebSocket {
+  readyState = 0;
+  binaryType = "arraybuffer";
+  private handlers: Record<string, ((event: unknown) => void)[]> = {};
+  constructor(public url: string) {
+    webSockets.push(this);
+    if (!server.accepting) return;
+    setTimeout(() => {
+      this.readyState = 1;
+      this.fire("open", {});
+    }, 0);
+  }
+  addEventListener(name: string, handler: (event: unknown) => void) {
+    (this.handlers[name] ??= []).push(handler);
+  }
+  removeEventListener(name: string, handler: (event: unknown) => void) {
+    this.handlers[name] = (this.handlers[name] ?? []).filter((h) => h !== handler);
+  }
+  close() {
+    this.readyState = 3;
+  }
+  send(data: Uint8Array) {
+    const frame = new Uint8Array(data);
+    setTimeout(() => this.receive(frame), 0);
+  }
+  private fire(name: string, event: unknown) {
+    for (const handler of this.handlers[name] ?? []) handler(event);
+  }
+  private reply(name: string, write: (encoder: encoding.Encoder) => void) {
+    const encoder = encoding.createEncoder();
+    encoding.writeVarString(encoder, name);
+    write(encoder);
+    const data = encoding.toUint8Array(encoder);
+    setTimeout(() => {
+      if (this.readyState === 1) this.fire("message", { data: data.buffer });
+    }, 0);
+  }
+  private receive(frame: Uint8Array) {
+    if (this.readyState !== 1 || frame.length <= 1) return;
+    const decoder = decoding.createDecoder(frame);
+    const name = decoding.readVarString(decoder);
+    const type = decoding.readVarUint(decoder);
+    if (type === MessageType.Auth) {
+      this.reply(name, (e) => {
+        encoding.writeVarUint(e, MessageType.Auth);
+        if (server.scope === "denied") {
+          encoding.writeVarUint(e, 1);
+          encoding.writeVarString(e, "permission-denied");
+        } else {
+          encoding.writeVarUint(e, 2);
+          encoding.writeVarString(e, server.scope);
+        }
+      });
+      return;
+    }
+    if (type !== MessageType.Sync) return;
+    const subtype = decoding.readVarUint(decoder);
+    const payload = decoding.readVarUint8Array(decoder);
+    if (subtype === messageYjsSyncStep1) {
+      this.reply(name, (e) => {
+        encoding.writeVarUint(e, MessageType.Sync);
+        encoding.writeVarUint(e, messageYjsSyncStep2);
+        encoding.writeVarUint8Array(e, Y.encodeStateAsUpdate(server.doc, payload));
+      });
+      this.reply(name, (e) => {
+        encoding.writeVarUint(e, MessageType.Sync);
+        encoding.writeVarUint(e, messageYjsSyncStep1);
+        encoding.writeVarUint8Array(e, Y.encodeStateVector(server.doc));
+      });
+      return;
+    }
+    if (subtype !== messageYjsSyncStep2 && subtype !== messageYjsUpdate) return;
+    const empty = payload.length === 2 && payload[0] === 0 && payload[1] === 0;
+    if (!empty) server.writes.push(payload);
+    const accepted = empty || (server.scope === "read-write" && !server.refuseWrites);
+    if (accepted && !empty) Y.applyUpdate(server.doc, payload);
+    this.reply(name, (e) => {
+      encoding.writeVarUint(e, MessageType.SyncStatus);
+      encoding.writeVarInt(e, accepted ? 1 : 0);
+    });
+    if (!accepted && server.ackAfterRefusal)
+      this.reply(name, (e) => {
+        encoding.writeVarUint(e, MessageType.SyncStatus);
+        encoding.writeVarInt(e, 1);
+      });
+  }
 }
 
-function recorder(
-  overrides: { throwOn?: "persistence" | "socket" | "provider" } = {},
-): Recorder {
-  const events: string[] = [];
-  const provider = { synced: false, unsyncedChanges: 0 };
-  const persistence = { synced: false };
-  let localSyncedHandler: (() => void) | null = null;
-  const rec: Recorder = {
-    events,
-    provider,
-    persistence,
-    config: null,
-    fireLocalSynced: () => localSyncedHandler?.(),
-    fireStatus: (status) => rec.config?.onStatus({ status }),
-    fireAuthFailure: () => rec.config?.onAuthenticationFailed(),
-    deps: {
-      collaborationUrl: () => "ws://collab.test/collab",
-      createDoc: () => {
-        events.push("doc:create");
-        return { destroy: () => events.push("doc:destroy") };
-      },
-      createPersistence: (name) => {
-        if (overrides.throwOn === "persistence") throw new Error("no indexeddb");
-        events.push(`persistence:create(${name})`);
-        return {
-          get synced() {
-            return persistence.synced;
-          },
-          on: (_event, handler) => {
-            localSyncedHandler = handler;
-          },
-          destroy: () => events.push("persistence:destroy"),
-        };
-      },
-      createSocket: (url) => {
-        if (overrides.throwOn === "socket") throw new Error("bad url");
-        events.push(`socket:create(${url})`);
-        return { destroy: () => events.push("socket:destroy") };
-      },
-      createProvider: (config) => {
-        if (overrides.throwOn === "provider") throw new Error("no provider");
-        events.push(`provider:create(${config.name},${config.token})`);
-        rec.config = config;
-        return {
-          get synced() {
-            return provider.synced;
-          },
-          get unsyncedChanges() {
-            return provider.unsyncedChanges;
-          },
-          attach: () => events.push("provider:attach"),
-          destroy: () => events.push("provider:destroy"),
-        };
+function installLocks() {
+  const held = new Set<string>();
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    value: {
+      async request(
+        name: string,
+        _options: unknown,
+        callback: (lock: unknown) => Promise<void> | void,
+      ) {
+        if (held.has(name)) return callback(null);
+        held.add(name);
+        try {
+          await callback({ name });
+        } finally {
+          held.delete(name);
+        }
       },
     },
-  };
-  return rec;
+  });
 }
 
-describe("pageDocumentName", () => {
-  it("matches the name page-editor.tsx uses, which is also the database name", () => {
-    expect(pageDocumentName("019fadf3-3252")).toBe("page.019fadf3-3252");
+let pageId: string;
+const caches: PageDraftCache[] = [];
+
+function confirm(cache: PageDraftCache, update: Uint8Array) {
+  cache.incoming(
+    {
+      readVarUint: () => messageYjsSyncStep2,
+      readVarUint8Array: () => update,
+    } as unknown as onMessageParameters["message"],
+    MessageType.Sync,
+  );
+}
+
+function text(doc: Y.Doc) {
+  return doc.getText("body").toString();
+}
+
+/** A page synced once online for `user`, holding the server's baseline. */
+async function syncedOnce(user = USER, page = pageId) {
+  const cache = new PageDraftCache(page, user, vi.fn());
+  await cache.restore();
+  confirm(cache, Y.encodeStateAsUpdate(server.doc));
+  await sleep(20);
+  cache.close();
+}
+
+/** An editor tab that edits the page offline; closed unless `keepOpen`. */
+async function editOffline(words: string, keepOpen = false, user = USER, page = pageId) {
+  const cache = new PageDraftCache(page, user, vi.fn());
+  caches.push(cache);
+  await cache.restore();
+  const body = cache.ydoc.getText("body");
+  cache.ydoc.transact(() => body.insert(body.length, words), editorOrigin);
+  await sleep(20);
+  if (!keepOpen) cache.close();
+  return cache;
+}
+
+const sessionOptions = {
+  url: "ws://collab",
+  WebSocketPolyfill: FakeWebSocket,
+};
+
+function push(
+  target: Partial<ResyncTarget> = {},
+  timeoutMs = 2_000,
+  shouldAbort = () => false,
+) {
+  return resyncPage(
+    { pageId, userId: USER, legacy: false, ...target },
+    {
+      openSession: (t, token) =>
+        openResyncSession(t, token, { ...sessionOptions, shouldAbort }),
+      getToken: async () => "token",
+      isTokenExpired: () => false,
+      shouldAbort,
+      wait: sleep,
+      now: () => Date.now(),
+      timeoutMs,
+      pollMs: 10,
+    },
+  );
+}
+
+const hasDrafts = () => journalHasDrafts(draftJournalName(pageId, USER));
+
+/** The raw keys of the journal's `custom` store. */
+async function journalKeys(): Promise<IDBValidKey[]> {
+  const request = indexedDB.open(draftJournalName(pageId, USER));
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
   });
-});
-
-describe("openResyncSession — construction", () => {
-  it("builds the four objects in the editor's order and attaches last", async () => {
-    // Any other order is a different lifecycle from the one the fork's pin
-    // protects. `attach()` last is what makes the socket connect at all.
-    const rec = recorder();
-
-    await openResyncSession("p1", "tok", rec.deps);
-
-    expect(rec.events).toEqual([
-      "doc:create",
-      "persistence:create(page.p1)",
-      "socket:create(ws://collab.test/collab)",
-      "provider:create(page.p1,tok)",
-      "provider:attach",
-    ]);
-  });
-
-  it("gives the provider the same document the persistence was given", async () => {
-    // Two documents here would mean the replayed offline edits never reach the
-    // handshake — the whole push would silently do nothing.
-    const seen: unknown[] = [];
-    const rec = recorder();
-    const deps: ResyncSessionDeps = {
-      ...rec.deps,
-      createPersistence: (name, doc) => {
-        seen.push(doc);
-        return rec.deps.createPersistence(name, doc);
-      },
-      createProvider: (config) => {
-        seen.push(config.document);
-        return rec.deps.createProvider(config);
-      },
-    };
-
-    await openResyncSession("p1", "tok", deps);
-
-    expect(seen).toHaveLength(2);
-    expect(seen[0]).toBe(seen[1]);
-  });
-
-  it("names the document and the database identically", async () => {
-    const names: string[] = [];
-    const rec = recorder();
-    const deps: ResyncSessionDeps = {
-      ...rec.deps,
-      createPersistence: (name, doc) => {
-        names.push(name);
-        return rec.deps.createPersistence(name, doc);
-      },
-      createProvider: (config) => {
-        names.push(config.name);
-        return rec.deps.createProvider(config);
-      },
-    };
-
-    await openResyncSession("p1", "tok", deps);
-
-    expect(names).toEqual(["page.p1", "page.p1"]);
-  });
-});
-
-describe("openResyncSession — sampling", () => {
-  it("starts with nothing claimed", async () => {
-    const rec = recorder();
-
-    const session = await openResyncSession("p1", "tok", rec.deps);
-
-    expect(session.sample()).toEqual({
-      localSynced: false,
-      connected: false,
-      synced: false,
-      unsyncedChanges: 0,
-      authenticationFailed: false,
+  try {
+    const keys = db.transaction("custom").objectStore("custom").getAllKeys();
+    return await new Promise((resolve, reject) => {
+      keys.onsuccess = () => resolve(keys.result);
+      keys.onerror = () => reject(keys.error);
     });
-  });
+  } finally {
+    db.close();
+  }
+}
 
-  it("reports the local replay from the event", async () => {
-    const rec = recorder();
-    const session = await openResyncSession("p1", "tok", rec.deps);
+/** Nothing of upstream's rollback (`discard()`) may have run. */
+async function expectNoRollback() {
+  const keys = (await journalKeys()).filter(Array.isArray) as unknown[][];
+  expect(keys.some((key) => key[0] === "draft")).toBe(true);
+  expect(keys.some((key) => key[0] === "draft-requires-write")).toBe(false);
+  expect(keys.some((key) => key[0] === "refused-copy")).toBe(false);
+  expect(Object.keys(localStorage).some((key) => key.includes(".refused."))).toBe(
+    false,
+  );
+}
 
-    rec.fireLocalSynced();
+async function writeLegacyDocument(words: string) {
+  const legacy = new Y.Doc();
+  Y.applyUpdate(legacy, Y.encodeStateAsUpdate(server.doc));
+  const body = legacy.getText("body");
+  body.insert(body.length, words);
+  const persistence = new IndexeddbPersistence(`page.${pageId}`, legacy);
+  await persistence.whenSynced;
+  await persistence.destroy();
+}
 
-    expect(session.sample().localSynced).toBe(true);
-  });
-
-  it("reports the local replay from the instance when the event was missed", async () => {
-    // y-indexeddb emits `synced` from a promise chain that can resolve before
-    // the handler is attached; the flag on the instance is the record of it.
-    const rec = recorder();
-    const session = await openResyncSession("p1", "tok", rec.deps);
-
-    rec.persistence.synced = true;
-
-    expect(session.sample().localSynced).toBe(true);
-  });
-
-  it("treats only Connected as connected", async () => {
-    const rec = recorder();
-    const session = await openResyncSession("p1", "tok", rec.deps);
-
-    rec.fireStatus("connecting");
-    expect(session.sample().connected).toBe(false);
-
-    rec.fireStatus("connected");
-    expect(session.sample().connected).toBe(true);
-
-    rec.fireStatus("disconnected");
-    expect(session.sample().connected).toBe(false);
-  });
-
-  it("passes the provider's own handshake and counter straight through", async () => {
-    const rec = recorder();
-    const session = await openResyncSession("p1", "tok", rec.deps);
-
-    rec.provider.synced = true;
-    rec.provider.unsyncedChanges = 4;
-
-    expect(session.sample()).toMatchObject({ synced: true, unsyncedChanges: 4 });
-  });
-
-  it("latches an authentication failure", async () => {
-    // It fires once; the verdict is read later, on the next poll.
-    const rec = recorder();
-    const session = await openResyncSession("p1", "tok", rec.deps);
-
-    rec.fireAuthFailure();
-
-    expect(session.sample().authenticationFailed).toBe(true);
-    expect(session.sample().authenticationFailed).toBe(true);
-  });
-
-  it("does not try to reconnect on an authentication failure", async () => {
-    // Unlike the editor's handler. `resync-page.ts` owns that decision, and a
-    // second reconnect path here would be a second lifecycle.
-    const rec = recorder();
-    await openResyncSession("p1", "tok", rec.deps);
-    const before = [...rec.events];
-
-    rec.fireAuthFailure();
-
-    expect(rec.events).toEqual(before);
-  });
+beforeEach(async () => {
+  pageId = crypto.randomUUID();
+  server.doc = new Y.Doc();
+  server.doc.getText("body").insert(0, "baseline");
+  server.scope = "read-write";
+  server.refuseWrites = false;
+  server.ackAfterRefusal = false;
+  server.accepting = true;
+  webSockets.length = 0;
+  resetOpenPageForTests();
+  server.writes = [];
+  installLocks();
+  await syncedOnce();
 });
 
-describe("openResyncSession — teardown", () => {
-  it("tears down in the editor's order, then releases the document", async () => {
-    const rec = recorder();
-    const session = await openResyncSession("p1", "tok", rec.deps);
-    rec.events.length = 0;
-
-    session.destroy();
-
-    expect(rec.events).toEqual([
-      "socket:destroy",
-      "provider:destroy",
-      "persistence:destroy",
-      "doc:destroy",
-    ]);
-  });
-
-  it("releases the document last, so nothing is torn down twice", async () => {
-    // `IndexeddbPersistence` registers `doc.on("destroy", this.destroy)` and
-    // removes it in `destroy()`. Destroying the doc first would run the
-    // persistence teardown from inside the document's own destroy.
-    const rec = recorder();
-    const session = await openResyncSession("p1", "tok", rec.deps);
-    rec.events.length = 0;
-
-    session.destroy();
-
-    expect(rec.events.indexOf("doc:destroy")).toBe(rec.events.length - 1);
-  });
+afterEach(() => {
+  caches.splice(0).forEach((cache) => cache.close());
+  Reflect.deleteProperty(navigator, "locks");
 });
 
-describe("openResyncSession — failed construction", () => {
-  it("rejects rather than returning a half-built session", async () => {
+describe("background push of the draft journal", () => {
+  it("pushes a closed tab's drafts and removes them once acknowledged", async () => {
+    await editOffline(" offline");
+    expect(await hasDrafts()).toBe(true);
+
+    await expect(push()).resolves.toEqual({ status: "synced" });
+
+    expect(text(server.doc)).toBe("baseline offline");
+    expect(await hasDrafts()).toBe(false);
+    const reopened = new PageDraftCache(pageId, USER, vi.fn());
+    caches.push(reopened);
+    await reopened.restore();
+    expect(text(reopened.ydoc)).toBe("baseline offline");
+    expect(reopened.hasPending).toBe(false);
+  });
+
+  it("reports a read-only page as blocked, sends nothing and keeps the drafts", async () => {
+    await editOffline(" offline");
+    server.scope = "readonly";
+
+    await expect(push()).resolves.toEqual({
+      status: "blocked",
+      reason: "not-accepted",
+    });
+
+    expect(server.writes).toEqual([]);
+    expect(text(server.doc)).toBe("baseline");
+    expect(await hasDrafts()).toBe(true);
+  });
+
+  it("reports a refused write as blocked and keeps the drafts", async () => {
+    await editOffline(" offline");
+    server.refuseWrites = true;
+
+    await expect(push()).resolves.toEqual({
+      status: "blocked",
+      reason: "not-accepted",
+    });
+
+    expect(await hasDrafts()).toBe(true);
+  });
+
+  it("reports a denied page as blocked, given a valid token", async () => {
+    await editOffline(" offline");
+    server.scope = "denied";
+
+    await expect(push()).resolves.toEqual({ status: "blocked", reason: "no-access" });
+    expect(await hasDrafts()).toBe(true);
+  });
+
+  it("retries, leaving the journal untouched, when the server never answers", async () => {
+    await editOffline(" offline");
+    server.accepting = false;
+
+    await expect(push({}, 300)).resolves.toEqual({
+      status: "retry",
+      reason: "no-handshake",
+    });
+    expect(await hasDrafts()).toBe(true);
+  });
+
+  it("leaves a live tab's drafts to that tab, then pushes them once it closes", async () => {
+    const liveTab = await editOffline(" live", true);
+
+    await expect(push()).resolves.toEqual({ status: "held" });
+    expect(text(server.doc)).toBe("baseline");
+    expect(await hasDrafts()).toBe(true);
+
+    liveTab.close();
+    await expect(push()).resolves.toEqual({ status: "synced" });
+    expect(text(server.doc)).toBe("baseline live");
+    expect(await hasDrafts()).toBe(false);
+  });
+
+  it("migrates a legacy y-indexeddb document into the journal and pushes it", async () => {
+    await writeLegacyDocument(" legacy");
+
+    await expect(push({ legacy: true })).resolves.toEqual({ status: "synced" });
+
+    expect(text(server.doc)).toBe("baseline legacy");
+    expect(await hasDrafts()).toBe(false);
+  });
+
+  it("does not create a legacy database for a legacy entry that has none", async () => {
+    await expect(push({ legacy: true })).resolves.toEqual({ status: "synced" });
+
+    const names = (await indexedDB.databases()).map((info) => info.name);
+    expect(names).not.toContain(`page.${pageId}`);
+  });
+
+  it("reads a legacy document the browser's database listing leaves out", async () => {
+    await writeLegacyDocument(" legacy");
+    const databases = vi.spyOn(indexedDB, "databases").mockResolvedValue([]);
+
+    await expect(push({ legacy: true })).resolves.toEqual({ status: "synced" });
+
+    expect(text(server.doc)).toBe("baseline legacy");
+    databases.mockRestore();
+  });
+
+  it("keeps its own migrated draft, without a rollback, when a write is refused", async () => {
+    await writeLegacyDocument(" legacy");
+    server.refuseWrites = true;
+
+    await expect(push({ legacy: true })).resolves.toEqual({
+      status: "blocked",
+      reason: "not-accepted",
+    });
+
+    await expectNoRollback();
+  });
+
+  it("keeps its own migrated draft, without a rollback, on a read-only page", async () => {
+    await writeLegacyDocument(" legacy");
+    server.scope = "readonly";
+
+    await expect(push({ legacy: true })).resolves.toEqual({
+      status: "blocked",
+      reason: "not-accepted",
+    });
+
+    expect(server.writes).toEqual([]);
+    await expectNoRollback();
+  });
+
+  it("never lets a later acknowledgement confirm a refused packet", async () => {
+    await editOffline(" offline");
+    server.refuseWrites = true;
+    server.ackAfterRefusal = true;
+
+    await expect(push()).resolves.toEqual({
+      status: "blocked",
+      reason: "not-accepted",
+    });
+    await sleep(30);
+
+    expect(await hasDrafts()).toBe(true);
+  });
+
+  it("hands the drafts it held to an editor that opened the page mid-push", async () => {
+    await editOffline(" offline");
+    server.accepting = false;
+    let editorOpen = false;
+    const outcome = push({}, 2_000, () => editorOpen);
+    await sleep(30);
+
+    // The editor authenticates while the session still holds the draft locks.
+    const editor = new PageDraftCache(pageId, USER, vi.fn());
+    caches.push(editor);
+    await editor.restore();
+    await editor.authenticated(true);
+    expect(text(editor.ydoc)).toBe("baseline");
+    registerOpenPageDrafts(pageId, editor);
+    editorOpen = true;
+
+    await expect(outcome).resolves.toEqual({ status: "aborted" });
+    await resumeOpenPageDrafts(pageId);
+
+    expect(text(editor.ydoc)).toBe("baseline offline");
+  });
+
+  it("does not open the journal at all when the editor already has the page", async () => {
+    await editOffline(" offline");
+
     await expect(
-      openResyncSession("p1", "tok", recorder({ throwOn: "persistence" }).deps),
-    ).rejects.toThrow("no indexeddb");
+      openResyncSession({ pageId, userId: USER, legacy: false }, "token", {
+        ...sessionOptions,
+        shouldAbort: () => true,
+      }),
+    ).rejects.toThrow();
+    expect(webSockets).toHaveLength(0);
+
+    const editor = new PageDraftCache(pageId, USER, vi.fn());
+    caches.push(editor);
+    await editor.restore();
+    expect(text(editor.ydoc)).toBe("baseline offline");
   });
 
-  it("releases the document when the persistence cannot be opened", async () => {
-    const rec = recorder({ throwOn: "persistence" });
-
-    await expect(openResyncSession("p1", "tok", rec.deps)).rejects.toThrow();
-
-    expect(rec.events).toEqual(["doc:create", "doc:destroy"]);
-  });
-
-  it("does not leak a socket when the provider cannot be built", async () => {
-    // A leaked socket is a WebSocket that keeps retrying for the life of the
-    // tab, once per failed pass.
-    const rec = recorder({ throwOn: "provider" });
-
-    await expect(openResyncSession("p1", "tok", rec.deps)).rejects.toThrow();
-
-    expect(rec.events).toContain("socket:destroy");
-    expect(rec.events).toContain("persistence:destroy");
-    expect(rec.events).toContain("doc:destroy");
-  });
-
-  it("does not leak the persistence when the socket cannot be built", async () => {
-    const rec = recorder({ throwOn: "socket" });
-
-    await expect(openResyncSession("p1", "tok", rec.deps)).rejects.toThrow();
-
-    expect(rec.events).toContain("persistence:destroy");
-    expect(rec.events).toContain("doc:destroy");
-  });
-});
-
-describe("realSessionDeps", () => {
-  it("is the default, so the production path is the one described above", async () => {
-    // The persistence is *replaced*, not merely observed. Letting the real one
-    // run reaches `new IndexeddbPersistence` in jsdom, which has no IndexedDB:
-    // y-indexeddb then rejects from inside its own promise chain, and vitest
-    // reports an unhandled error and **exits 1 with every test passing**. A red
-    // build that says "413 passed" is worse than a missing test.
-    const spy = vi
-      .spyOn(realSessionDeps, "createPersistence")
-      .mockImplementation(() => {
-        throw new Error("stubbed: no IndexedDB in jsdom");
+  it("closes its socket even when an earlier teardown step throws", async () => {
+    await editOffline(" offline");
+    server.accepting = false;
+    const session = await openResyncSession(
+      { pageId, userId: USER, legacy: false },
+      "token",
+      sessionOptions,
+    );
+    await sleep(10);
+    const ws = webSockets.at(-1)!;
+    ws.readyState = 1;
+    const destroy = vi
+      .spyOn(HocuspocusProvider.prototype, "destroy")
+      .mockImplementationOnce(() => {
+        throw new Error("provider teardown failed");
       });
 
-    await expect(openResyncSession("p1", "tok")).rejects.toThrow("stubbed");
+    expect(() => session.destroy()).toThrow("provider teardown failed");
+    destroy.mockRestore();
 
-    expect(spy).toHaveBeenCalledWith("page.p1", expect.anything());
-    spy.mockRestore();
+    expect(ws.readyState).toBe(3);
+    // The cache was closed too: its draft locks are free for an editor.
+    await sleep(0);
+    const editor = new PageDraftCache(pageId, USER, vi.fn());
+    caches.push(editor);
+    await editor.restore();
+    expect(text(editor.ydoc)).toBe("baseline offline");
+  });
+});
+
+describe("listPagesWithDrafts", () => {
+  it("lists only the given user's journals holding drafts, and opens no other user's", async () => {
+    const otherPage = crypto.randomUUID();
+    const cleanPage = crypto.randomUUID();
+    await editOffline(" mine");
+    await syncedOnce("user-2", otherPage);
+    await editOffline(" theirs", false, "user-2", otherPage);
+    await syncedOnce(USER, cleanPage);
+    const open = vi.spyOn(indexedDB, "open");
+
+    const pages = await listPagesWithDrafts(USER);
+
+    expect(pages).toContain(pageId);
+    expect(pages).not.toContain(otherPage);
+    expect(pages).not.toContain(cleanPage);
+    const opened = open.mock.calls.map(([name]) => name);
+    expect(opened.some((name) => name.includes(".user.user-2"))).toBe(false);
+    open.mockRestore();
   });
 
-  it("names its document the same way the standalone helper does", () => {
-    // The rest of the default bundle cannot be constructed under jsdom at all,
-    // so what is pinned here is the part that can be: the naming both the
-    // provider and the y-indexeddb database key off.
-    expect(pageDocumentName("p1")).toBe("page.p1");
+  it("answers null when databases cannot be enumerated and no page is known", async () => {
+    const factory = { open: indexedDB.open.bind(indexedDB) } as unknown as IDBFactory;
+
+    await expect(listPagesWithDrafts(USER, { idb: factory })).resolves.toBeNull();
+  });
+
+  it("probes the known pages' journals when databases cannot be enumerated", async () => {
+    const cleanPage = crypto.randomUUID();
+    await editOffline(" mine");
+    await syncedOnce(USER, cleanPage);
+    const open = vi.spyOn(indexedDB, "open");
+    const factory = {
+      open: (name: string) => indexedDB.open(name),
+    } as unknown as IDBFactory;
+
+    const pages = await listPagesWithDrafts(USER, {
+      idb: factory,
+      knownPageIds: () => [pageId, cleanPage, pageId],
+    });
+
+    expect(pages).toEqual([pageId]);
+    expect(open.mock.calls.every(([name]) => String(name).endsWith(`.user.${USER}`))).toBe(
+      true,
+    );
+    open.mockRestore();
   });
 });

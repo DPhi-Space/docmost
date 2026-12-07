@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { Button, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
@@ -16,10 +16,11 @@ import {
 } from "@docmost/editor-ext";
 import { mainExtensions } from "@/features/editor/extensions/extensions";
 import type { IPage } from "@/features/page/types/page.types.ts";
+import { registerOpenPageDrafts } from "./open-page-registry";
 
 type RefusableDoc = {
   ydoc: Y.Doc;
-  cache?: { hasPending: boolean };
+  cache?: { hasPending: boolean; resumeDrafts?: () => Promise<void> };
   discardRejectedChanges: (forgetPage?: boolean) => boolean;
 };
 
@@ -133,6 +134,15 @@ export function useRefusedEditsNotice<T extends RefusableDoc | null>(
     title:
       title || (context.current.pageId === pageId ? context.current.title : ""),
   };
+
+  // Background sync hands this cache the drafts it held while the page opened.
+  const cache = localDoc?.cache;
+  useEffect(() => {
+    if (!cache?.resumeDrafts) return;
+    return registerOpenPageDrafts(pageId, {
+      resumeDrafts: () => cache.resumeDrafts!(),
+    });
+  }, [cache, pageId]);
 
   return useMemo(() => {
     if (!localDoc) return localDoc;

@@ -1,12 +1,10 @@
 /**
  * Turning a page id into something a user can click.
  *
- * The dirty registry is written from the phase-2 editor hook, which knows only
- * a `pageId`; the blocked list has to show a title and link to the page. The
- * missing pieces — slug, title, space slug — live in the React Query cache, and
- * the hook cannot reach it: `useQueryClient()` needs a provider the hook's unit
- * tests do not mount, and importing the app's exported client from `main.tsx`
- * would drag `ReactDOM.createRoot` into every test that touches the gate.
+ * Blocked pages and queued uploads are recorded knowing only a `pageId`; the
+ * blocked list has to show a title and link to the page. The missing pieces —
+ * slug, title, space slug — live in the React Query cache, which the upload
+ * call sites cannot reach without importing the app's client from `main.tsx`.
  *
  * So the resolver is *installed* rather than imported. `use-offline-resync.ts`
  * mounts inside the provider tree and sets it; everything below degrades to

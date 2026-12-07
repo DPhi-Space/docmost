@@ -6,43 +6,25 @@
  * is written against a `ResyncSession` interface so the judgement can be tested
  * without a WebSocket.
  *
- * ## What the provider actually tells us (read out of 4.5.0, not assumed; unchanged from 3.4.4)
+ * The edits are upstream's draft journal (`PageDraftCache`): a draft is
+ * removed only once the server has acknowledged the packet that carried it, so
+ * "nothing pending" is the evidence that the push landed, and a refusal leaves
+ * every draft where it was.
  *
- * - `provider.synced` is set to `true` when the **server sends SyncStep2**
- *   (`applySyncMessage`: `if (emitSynced && syncMessageType === messageYjsSyncStep2)`),
- *   not when our writes land. It therefore means "the handshake completed" and
- *   it becomes true even on a connection the server has marked read-only.
- * - `provider.unsyncedChanges` is seeded to exactly 1 by `startSync()`
- *   (`resetUnsyncedChanges`, which *assigns* 1 rather than incrementing, so any
- *   count accumulated while the socket was still opening is discarded), and is
- *   decremented only by `SyncStatus(true)`. There is no `false` branch. So the
- *   counter reaching zero is the *only* evidence the server accepted our
- *   updates, and a counter pinned above zero on a completed handshake is the
- *   signature of a read-only connection.
- *
- * The offline edits themselves ride the handshake: the client answers the
- * server's SyncStep1 with a SyncStep2 containing everything the server lacks.
- * That is why waiting for local (y-indexeddb) sync first matters — a handshake
- * that completes before the stored document has been replayed would push an
- * incomplete diff and then have to catch up through a second round.
- *
- * ## The four outcomes
+ * ## The outcomes
  *
  * | outcome | means | what the manager does |
  * |---|---|---|
- * | `synced` | handshake completed and the counter drained | forget the entry |
+ * | `synced` | every draft this session held was acknowledged and the journal is empty | forget the entry |
  * | `blocked` | the server answered, and refused | mark, keep, tell the user |
  * | `retry` | we never got a usable answer | leave untouched, back off |
+ * | `held` | the journal's remaining drafts belong to a live tab, which pushes them itself | leave untouched, back off |
  * | `aborted` | the editor took this document | leave untouched, move on |
  *
- * The distinction between `blocked` and `retry` is the one that matters: a
- * network that died mid-pass must never be reported to the user as "this page
- * could not sync", and a locked page must never be retried forever in silence.
- * The discriminator is whether a handshake was observed **and the connection is
- * still live when the timeout expires** — a handshake earlier in the pass does
- * not mean the server refused anything if the socket then dropped; only a
- * server that is answering right now and still not draining the counter has
- * refused.
+ * `blocked` requires the server to say so: a read-only authentication, a
+ * `SyncStatus(false)` answer, or an authentication failure with a token that
+ * is demonstrably not expired. A network that died mid-pass, or a server that
+ * never acknowledged inside the timeout, is a `retry`, never a refusal.
  */
 
 import type { BlockedReason } from "./dirty-pages";
@@ -53,50 +35,65 @@ export const RESYNC_PAGE_TIMEOUT_MS = 30_000;
 export const RESYNC_POLL_MS = 250;
 
 export type RetryReason =
-  /** No collaboration token could be obtained (offline, or a failing API). */
+  /** No collaboration token for the journal's user could be obtained. */
   | "no-token"
   /** The handshake never completed inside the timeout. */
   | "no-handshake"
   /** A handshake completed, but the connection died before the push landed. */
   | "connection-lost"
-  /** The session could not be constructed at all. */
+  /** A live connection did not acknowledge every draft inside the timeout. */
+  | "no-ack"
+  /** The session could not be constructed, or its journal could not be written. */
   | "session-failed";
 
 export type PageResyncOutcome =
   | { status: "synced" }
   | { status: "blocked"; reason: BlockedReason }
   | { status: "retry"; reason: RetryReason }
+  | { status: "held" }
   | { status: "aborted" };
 
 /** One sample of a live collaboration session. */
 export interface ResyncSessionSample {
-  /** y-indexeddb has finished replaying `page.<pageId>`. */
-  localSynced: boolean;
   /** The socket is up. */
   connected: boolean;
   /** The document handshake completed (server sent SyncStep2). */
   synced: boolean;
-  /** `HocuspocusProvider.unsyncedChanges`. */
-  unsyncedChanges: number;
-  /**
-   * `onAuthenticationFailed` fired. Meaningful only together with the token:
-   * with a token that is demonstrably not expired it means the page is gone or
-   * access to it was revoked.
-   */
+  /** The latest write-authorized authentication has finished adopting drafts. */
+  settled: boolean;
+  /** The session's draft cache still holds unacknowledged drafts. */
+  pending: boolean;
+  /** The server authenticated the connection read-only. */
+  readOnly: boolean;
+  /** The server answered a write with `SyncStatus(false)`. */
+  refused: boolean;
+  /** `onAuthenticationFailed` fired; judged together with the token's expiry. */
   authenticationFailed: boolean;
+  /** The draft cache reported an IndexedDB failure. */
+  storageFailed: boolean;
 }
 
 export interface ResyncSession {
   sample(): ResyncSessionSample;
-  /** Tear down socket, provider and persistence. Must never throw. */
+  /** Whether the page's journal still holds drafts, of any owner. */
+  journalHasDrafts(): Promise<boolean>;
+  /** Tear down socket, provider and cache. Must never throw. */
   destroy(): void;
 }
 
+export interface ResyncTarget {
+  pageId: string;
+  /** The verified user whose journal is pushed, and whose token pushes it. */
+  userId: string;
+  /** Also migrate the page's legacy y-indexeddb document into the journal. */
+  legacy: boolean;
+}
+
 export interface ResyncPageDeps {
-  /** Construct and attach a session for `page.<pageId>`. */
-  openSession(pageId: string, token: string): Promise<ResyncSession>;
-  /** A collaboration token, refreshed if the held one has expired. */
-  getToken(): Promise<string | undefined>;
+  /** May reject when `shouldAbort` turns true while it opens. */
+  openSession(target: ResyncTarget, token: string): Promise<ResyncSession>;
+  /** A collaboration token for `userId`; undefined if none can be had. */
+  getToken(userId: string): Promise<string | undefined>;
   /** `isCollabTokenExpired`; injected so the auth verdict is testable. */
   isTokenExpired(token: string): boolean;
   /** The editor has taken this document and we must stand down. */
@@ -107,16 +104,9 @@ export interface ResyncPageDeps {
   pollMs?: number;
 }
 
-/**
- * Attempt one page, always tearing the session down before returning.
- *
- * Nothing in here touches the page's Yjs document beyond what the provider does
- * on its own: no update is constructed, discarded or replayed by this code. A
- * page that cannot be pushed keeps its local content exactly as it was, which
- * is what makes "blocked" a report rather than a loss.
- */
+/** Attempt one page, always tearing the session down before returning. */
 export async function resyncPage(
-  pageId: string,
+  target: ResyncTarget,
   deps: ResyncPageDeps,
 ): Promise<PageResyncOutcome> {
   const {
@@ -129,25 +119,25 @@ export async function resyncPage(
     timeoutMs = RESYNC_PAGE_TIMEOUT_MS,
     pollMs = RESYNC_POLL_MS,
   } = deps;
+  const { pageId } = target;
 
   if (shouldAbort(pageId)) return { status: "aborted" };
 
-  const token = await getToken();
+  const token = await getToken(target.userId);
   if (!token) return { status: "retry", reason: "no-token" };
 
   let session: ResyncSession;
   try {
-    session = await openSession(pageId, token);
+    session = await openSession(target, token);
   } catch {
-    return { status: "retry", reason: "session-failed" };
+    // A session stands itself down when the editor takes the page while it opens.
+    return shouldAbort(pageId)
+      ? { status: "aborted" }
+      : { status: "retry", reason: "session-failed" };
   }
 
   try {
     const deadline = now() + timeoutMs;
-    // Latched: the server answered our handshake at least once. Necessary for
-    // "refused" but not sufficient — the deadline check below also requires the
-    // connection to be live *now*, or a socket that died mid-push would be
-    // reported as a refusal.
     let handshakeObserved = false;
 
     for (;;) {
@@ -156,38 +146,31 @@ export async function resyncPage(
       const sample = session.sample();
 
       if (sample.authenticationFailed) {
-        // A token we can still read, with an expiry in the future, and the
-        // server refused it anyway: the refusal is about the page, not the
-        // token. An unreadable or expired token is simply a stale token — the
-        // next pass fetches a new one.
         return isTokenExpired(token)
           ? { status: "retry", reason: "no-token" }
           : { status: "blocked", reason: "no-access" };
       }
+      if (sample.readOnly || sample.refused) {
+        return { status: "blocked", reason: "not-accepted" };
+      }
+      if (sample.storageFailed) {
+        return { status: "retry", reason: "session-failed" };
+      }
 
       if (sample.connected && sample.synced) {
         handshakeObserved = true;
-        // `localSynced` is required *here* and not earlier: it is what
-        // guarantees the zero counter means "everything on disk landed"
-        // rather than "there was nothing to send yet".
-        if (sample.localSynced && sample.unsyncedChanges === 0) {
-          return { status: "synced" };
+        if (sample.settled && !sample.pending) {
+          return (await session.journalHasDrafts())
+            ? { status: "held" }
+            : { status: "synced" };
         }
       }
 
       if (now() >= deadline) {
-        // "The server refused" requires the server to be answering right now:
-        // a live socket whose *current* handshake completed and whose counter
-        // is still pinned. A handshake latched earlier on a connection that has
-        // since dropped — or that reconnected in the last poll and has not
-        // re-synced — is a flaky link, not a refusal; the entry stays queued
-        // and the next pass retries it.
-        if (handshakeObserved && sample.connected && sample.synced) {
-          return { status: "blocked", reason: "not-accepted" };
-        }
+        if (!handshakeObserved) return { status: "retry", reason: "no-handshake" };
         return {
           status: "retry",
-          reason: handshakeObserved ? "connection-lost" : "no-handshake",
+          reason: sample.connected && sample.synced ? "no-ack" : "connection-lost",
         };
       }
 

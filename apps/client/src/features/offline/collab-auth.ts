@@ -43,3 +43,14 @@ export function isCollabTokenExpired(
     return true;
   }
 }
+
+/** The token's subject and workspace, or null if it cannot be read. */
+export function readCollabTokenClaims(
+  token: string,
+): { sub?: string; workspaceId?: string } | null {
+  try {
+    return jwtDecode<{ sub?: string; workspaceId?: string }>(token);
+  } catch {
+    return null;
+  }
+}

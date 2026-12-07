@@ -45,9 +45,6 @@
  *
  * What preservation keeps is exactly what is needed to recover the work:
  * - the `page.<pageId>` database of every page the dirty registry lists;
- * - the sync markers for those same pages, and no others (a marker whose
- *   document has been deleted is the lie `offline-edit-gate.ts` refuses to act
- *   on);
  * - the registry itself, stamped with its owner;
  * - the upload outbox (phase 4), whenever it holds records — its blobs are the
  *   only copy of drawings and files the server never received, and the same
@@ -59,7 +56,7 @@
  *   document, so "no dirty pages" does not imply "no pending work".
  *
  * Everything else still goes: the dehydrated query cache, the runtime caches
- * (attachments included), every other page's database, every other marker. With
+ * (attachments included), every other page's database. With
  * nothing pending, the 401 path is the logout path except that upstream's
  * per-user draft databases are kept.
  */

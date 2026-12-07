@@ -1,8 +1,7 @@
 /**
  * Erase everything this browser profile kept about the signed-in user.
  *
- * Three stores accumulate user content on disk, and until now none of them were
- * cleaned up on logout:
+ * These stores accumulate user content on disk:
  *
  * 1. the dehydrated React Query cache (new in this phase — user, workspace,
  *    space tree, and the full body of every page visited);
@@ -11,9 +10,8 @@
  *    makes considerably more visible;
  * 3. the service worker's runtime caches, which include `GET /api/files/*`
  *    responses, i.e. attachments;
- * 4. the phase-2 per-page sync markers, which record which pages this user was
- *    allowed to sync — both a small disclosure and, left behind, a way for the
- *    next user of the browser to be handed an offline editor on them;
+ * 4. the `docmost-offline-sync` database of per-page sync markers, which
+ *    nothing writes any more; it is deleted so the page ids it names go too;
  * 5. the phase-3 dirty-page registry, which names the pages this user edited
  *    offline and, for blocked entries, their titles and space slugs. It is the
  *    most directly readable of the five — and, left behind, it would aim the
@@ -51,16 +49,14 @@ import {
   deletePersistedQueryCache,
   stopPersistingQueryCache,
 } from "./persisted-store";
-import {
-  clearPageSyncMarkers,
-  clearPageSyncMarkersExcept,
-} from "./sync-markers";
 import { clearDirtyPages } from "./dirty-pages";
 import { clearUploadOutbox } from "./upload-outbox";
 import { forgetOfflineDataOwner } from "./owner-hint";
 
 /** y-indexeddb database name for a page: the editor's room name, `page.<pageId>`. */
 const PAGE_DB_PREFIX = "page.";
+
+const LEGACY_SYNC_MARKER_DB = "docmost-offline-sync";
 
 /**
  * Upstream's per-account draft cache (`PageDraftCache`): `page.<pageId>.user.<userId>`.
@@ -104,16 +100,13 @@ export interface ClearOfflineDataDeps {
   caches?: CacheStorage | null;
   deletePersistedQueryCache?: () => Promise<void>;
   stopPersistingQueryCache?: () => void;
-  /** Phase 2's per-page "has completed a real remote sync" markers. */
-  clearPageSyncMarkers?: () => Promise<void>;
   /** Phase 3's registry of pages with edits that were never pushed. */
   clearDirtyPages?: () => Promise<void>;
   /** Phase 4's queue of attachment uploads that were never pushed. */
   clearUploadOutbox?: () => Promise<void>;
-  clearPageSyncMarkersExcept?: (keep: readonly string[]) => Promise<void>;
   deleteTimeoutMs?: number;
   /**
-   * Page ids whose `page.<pageId>` database — and sync marker — survive this
+   * Page ids whose `page.<pageId>` database survives this
    * call. **Only** `clearOfflineDataOnSessionExpiry` passes this, and only for
    * pages the dirty registry says hold unpushed edits.
    *
@@ -121,7 +114,7 @@ export interface ClearOfflineDataDeps {
    */
   preservePageIds?: readonly string[];
   /**
-   * Keep **every** `page.*` database and every marker.
+   * Keep **every** `page.*` database.
    *
    * The one case: session expiry could not read the dirty registry, so it
    * cannot say which documents hold unpushed work. "I cannot tell" must not
@@ -232,8 +225,6 @@ export async function clearOfflineData(
     caches: cacheStorage = globalThis.caches,
     deletePersistedQueryCache: deleteCache = deletePersistedQueryCache,
     stopPersistingQueryCache: stopPersisting = stopPersistingQueryCache,
-    clearPageSyncMarkers: clearMarkers = clearPageSyncMarkers,
-    clearPageSyncMarkersExcept: clearMarkersExcept = clearPageSyncMarkersExcept,
     clearDirtyPages: clearDirty = clearDirtyPages,
     clearUploadOutbox: clearOutbox = clearUploadOutbox,
     deleteTimeoutMs = DEFAULT_DELETE_TIMEOUT_MS,
@@ -264,14 +255,6 @@ export async function clearOfflineData(
 
   await Promise.allSettled([
     deleteCache(),
-    // A marker for a page whose document has just been deleted is precisely the
-    // "marker without content" state the gate refuses to trust, so the two are
-    // narrowed together or not at all.
-    preserveAllPages
-      ? Promise.resolve()
-      : preservePageIds.length > 0
-        ? clearMarkersExcept(preservePageIds)
-        : clearMarkers(),
     preserveDirtyPages && preservingSomething
       ? Promise.resolve()
       : clearDirty(),
@@ -301,22 +284,27 @@ async function deletePageDatabases(
   if (!idb) return;
 
   let names: readonly string[];
+  let legacyMarkers = true;
   if (typeof idb.databases === "function") {
-    const listed = await idb.databases();
-    names = pageDatabaseNames(
-      listed.map((info) => info.name).filter((n): n is string => Boolean(n)),
-    );
+    const listed = (await idb.databases())
+      .map((info) => info.name)
+      .filter((n): n is string => Boolean(n));
+    names = pageDatabaseNames(listed);
+    legacyMarkers = listed.includes(LEGACY_SYNC_MARKER_DB);
   } else {
     names = fallbackNames;
   }
 
   const preserved = new Set(preserveNames);
-  await Promise.allSettled(
-    names
+  await Promise.allSettled([
+    ...(legacyMarkers
+      ? [deleteDatabase(idb, LEGACY_SYNC_MARKER_DB, timeoutMs)]
+      : []),
+    ...names
       .filter((name) => !preserved.has(name))
       .filter((name) => !(keepUserDrafts && isUserDraftDatabase(name)))
       .map((name) => deleteDatabase(idb, name, timeoutMs)),
-  );
+  ]);
 }
 
 /**
