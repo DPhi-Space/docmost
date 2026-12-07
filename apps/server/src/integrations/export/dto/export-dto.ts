@@ -44,3 +44,8 @@ export class ExportSpaceDto {
   @IsBoolean()
   includeAttachments?: boolean;
 }
+export class ExportPageDocxDto {
+  @IsString()
+  @IsNotEmpty()
+  pageId: string;
+}

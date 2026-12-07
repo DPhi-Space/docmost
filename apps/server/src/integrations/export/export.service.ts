@@ -42,7 +42,11 @@ import {
   getProsemirrorContent,
   updateUserMentionLabels,
 } from '../../common/helpers/prosemirror/utils';
-import { htmlToMarkdown, ItemsByLabel } from '@docmost/editor-ext';
+import {
+  htmlToMarkdown,
+  ItemsByLabel,
+  pageNodeToDocxBuffer,
+} from '@docmost/editor-ext';
 import { validate as isValidUUID } from 'uuid';
 
 type AllowedAttachment = { id: string; fileName: string; filePath: string };
@@ -106,6 +110,53 @@ export class ExportService {
     }
 
     return;
+  }
+
+  async exportPageDocx(page: Page, userId: string): Promise<Buffer> {
+    const baseUrl = await this.getWorkspaceBaseUrl(page.workspaceId);
+    let content = await this.turnPageMentionsToLinks(
+      getProsemirrorContent(page.content),
+      page.workspaceId,
+      baseUrl,
+      userId,
+    );
+    content = await this.applyCurrentUserNames(content, page.workspaceId);
+
+    if (page.title) {
+      content.content.unshift({
+        type: 'heading',
+        attrs: { level: 1 },
+        content: [{ type: 'text', text: getPageTitle(page.title) }],
+      });
+    }
+
+    const allowed = await this.resolveAccessibleAttachments(
+      { [page.id]: [{ ...page, content }] },
+      userId,
+      false,
+    );
+
+    // The serializer asks for images by `src || attachmentId`; only attachments
+    // the user may read are embedded, external URLs are never fetched.
+    const doc = jsonToNode(content);
+    const attachmentBySrc = new Map<string, AllowedAttachment>();
+    doc.descendants((node) => {
+      const attachment = allowed.get(node.attrs?.attachmentId);
+      if (attachment) {
+        attachmentBySrc.set(
+          node.attrs.src || node.attrs.attachmentId,
+          attachment,
+        );
+      }
+    });
+
+    return pageNodeToDocxBuffer(doc, async (src) => {
+      const attachment = attachmentBySrc.get(src);
+      if (!attachment) {
+        throw new Error('Image not embeddable');
+      }
+      return this.storageService.read(attachment.filePath);
+    });
   }
 
   async exportPages(
