@@ -14,6 +14,8 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { AuthUser } from '../../common/decorators/auth-user.decorator';
 import { AuthWorkspace } from '../../common/decorators/auth-workspace.decorator';
 import { SkipTransform } from '../../common/decorators/skip-transform.decorator';
+import { ApiKeyScope } from '../../common/decorators/api-key-scope.decorator';
+import { JwtType } from '../auth/dto/jwt-payload';
 import { User, Workspace } from '@docmost/db/types/entity.types';
 import { McpService } from './mcp.service';
 
@@ -33,6 +35,7 @@ import { McpService } from './mcp.service';
 export class McpController {
   constructor(private readonly mcpService: McpService) {}
 
+  @ApiKeyScope('read')
   @Post()
   @SkipTransform()
   async handlePost(
@@ -44,6 +47,7 @@ export class McpController {
     return this.handle(req, res, user, workspace);
   }
 
+  @ApiKeyScope('read')
   @Get()
   @SkipTransform()
   async handleGet(
@@ -55,6 +59,7 @@ export class McpController {
     return this.handle(req, res, user, workspace);
   }
 
+  @ApiKeyScope('read')
   @Delete()
   @SkipTransform()
   async handleDelete(
@@ -78,7 +83,19 @@ export class McpController {
       throw new ForbiddenException('MCP is not enabled for this workspace');
     }
 
-    const server = this.mcpService.buildServer({ user, workspace });
+    // The handlers are marked read so read-only keys get in; McpService keeps
+    // the write tools away from any key without the write scope.
+    const principal = (req as any).user;
+    const apiKeyScopes: string[] | undefined =
+      principal?.authType === JwtType.API_KEY
+        ? (principal.apiKey?.scopes ?? [])
+        : undefined;
+
+    const server = this.mcpService.buildServer({
+      user,
+      workspace,
+      apiKeyScopes,
+    });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,
