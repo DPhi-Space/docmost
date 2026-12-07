@@ -9,7 +9,7 @@ import { WorkspaceRepo } from '@docmost/db/repos/workspace/workspace.repo';
 import { TokenService } from '../auth/services/token.service';
 import { JwtApiKeyPayload } from '../auth/dto/jwt-payload';
 import { PaginationOptions } from '@docmost/db/pagination/pagination-options';
-import { User, Workspace } from '@docmost/db/types/entity.types';
+import { ApiKey, User, Workspace } from '@docmost/db/types/entity.types';
 import { isUserDisabled } from '../../common/helpers';
 import { CreateApiKeyDto } from './dto/api-key.dto';
 
@@ -46,6 +46,7 @@ export class ApiKeyService {
       creatorId: user.id,
       workspaceId,
       expiresAt,
+      ...(dto.scopes && { scopes: dto.scopes }),
     });
 
     // The API key is a self-contained JWT signed with the app secret. It is
@@ -79,11 +80,11 @@ export class ApiKeyService {
   /**
    * Resolves an API-key JWT payload into the authenticated principal.
    * Mirrors the contract that jwt.strategy expects for access tokens:
-   * it returns `{ user, workspace }` on success, or throws Unauthorized.
+   * it returns `{ user, workspace, apiKey }` on success, or throws Unauthorized.
    */
   async validateApiKey(
     payload: JwtApiKeyPayload,
-  ): Promise<{ user: User; workspace: Workspace }> {
+  ): Promise<{ user: User; workspace: Workspace; apiKey: ApiKey }> {
     const apiKey = await this.apiKeyRepo.findById(payload.apiKeyId);
 
     // Missing or revoked (soft-deleted) keys are rejected.
@@ -113,6 +114,7 @@ export class ApiKeyService {
 
     await this.apiKeyRepo.updateLastUsed(apiKey.id);
 
-    return { user, workspace };
+    // JwtAuthGuard reads apiKey.scopes to decide what the key may do.
+    return { user, workspace, apiKey };
   }
 }
