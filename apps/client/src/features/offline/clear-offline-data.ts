@@ -51,7 +51,7 @@ import {
 } from "./persisted-store";
 import { clearDirtyPages } from "./dirty-pages";
 import { clearUploadOutbox } from "./upload-outbox";
-import { forgetOfflineDataOwner } from "./owner-hint";
+import { forgetOfflineDataOwner, forgetPendingRecovery } from "./owner-hint";
 
 /** y-indexeddb database name for a page: the editor's room name, `page.<pageId>`. */
 const PAGE_DB_PREFIX = "page.";
@@ -151,6 +151,8 @@ export interface ClearOfflineDataDeps {
    * the fact when it preserves.
    */
   forgetOwnerHint?: () => void;
+  /** Drops the login-page notice of a previous session expiry. */
+  forgetPendingRecovery?: () => void;
 }
 
 /**
@@ -234,6 +236,7 @@ export async function clearOfflineData(
     preserveUploadOutbox = false,
     keepUserDraftDatabases = false,
     forgetOwnerHint = forgetOfflineDataOwner,
+    forgetPendingRecovery: forgetNotice = forgetPendingRecovery,
   } = deps;
 
   const preservingSomething =
@@ -246,6 +249,9 @@ export async function clearOfflineData(
   // The owner hint is a stable user identifier and belongs to the session that
   // is ending. Session expiry re-writes it afterwards for the data it keeps.
   if (!preservingSomething) forgetOwnerHint();
+  // Before any await: session expiry writes its notice while this call is
+  // still running, and must not have it removed afterwards.
+  forgetNotice();
 
   // Read the page database names while the cache is still populated — the
   // fallback path derives them from it.

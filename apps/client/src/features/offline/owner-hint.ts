@@ -16,6 +16,9 @@
 
 export const OFFLINE_DATA_OWNER_KEY = "docmost.offline.owner";
 
+/** The login-page notice written by `session-expiry.ts`. */
+export const PENDING_RECOVERY_KEY = "docmost.offline.pending-recovery";
+
 /** The slice of `Storage` this module uses; injected in tests. */
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -50,6 +53,16 @@ export function readOfflineDataOwnerHint(
     return storage?.getItem(OFFLINE_DATA_OWNER_KEY) ?? null;
   } catch {
     return null;
+  }
+}
+
+export function forgetPendingRecovery(
+  storage: StorageLike | null = defaultOwnerStorage(),
+): void {
+  try {
+    storage?.removeItem(PENDING_RECOVERY_KEY);
+  } catch {
+    /* nothing to do */
   }
 }
 

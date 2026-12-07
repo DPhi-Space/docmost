@@ -546,4 +546,36 @@ describe("listPagesWithDrafts", () => {
     );
     open.mockRestore();
   });
+
+  it("never creates the journal it probes", async () => {
+    const absent = crypto.randomUUID();
+    const name = draftJournalName(absent, USER);
+
+    await expect(journalHasDrafts(name)).resolves.toBe(false);
+
+    // Some implementations (fake-indexeddb among them) keep a version-0 shell
+    // after an aborted creation; it has no layout and the editor upgrades it.
+    const kept = (await indexedDB.databases()).find((info) => info.name === name);
+    expect(kept?.version ?? 0).toBe(0);
+    const editor = new PageDraftCache(absent, USER, vi.fn());
+    caches.push(editor);
+    await editor.restore();
+  });
+
+  it("lists an unreadable journal only when asked to", async () => {
+    const broken = crypto.randomUUID();
+    const factory = {
+      databases: async () => [{ name: draftJournalName(broken, USER), version: 1 }],
+      open: () => {
+        const request = { error: new Error("unreadable") } as unknown as IDBOpenDBRequest;
+        queueMicrotask(() => request.onerror?.(new Event("error")));
+        return request;
+      },
+    } as unknown as IDBFactory;
+
+    await expect(listPagesWithDrafts(USER, { idb: factory })).resolves.toEqual([broken]);
+    await expect(
+      listPagesWithDrafts(USER, { idb: factory, includeUnreadable: false }),
+    ).resolves.toEqual([]);
+  });
 });

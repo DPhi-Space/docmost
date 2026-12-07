@@ -58,7 +58,8 @@
  * Everything else still goes: the dehydrated query cache, the runtime caches
  * (attachments included), every other page's database. With
  * nothing pending, the 401 path is the logout path except that upstream's
- * per-user draft databases are kept.
+ * per-user draft databases are kept. Pages with drafts in the owner's journals
+ * are named in the login-page notice alongside the registry's.
  */
 
 import { clearOfflineData, type ClearOfflineDataDeps } from "./clear-offline-data";
@@ -68,22 +69,26 @@ import {
   type DirtyPagesRead,
 } from "./dirty-pages";
 import { readUploadOutbox, type UploadOutboxRead } from "./upload-outbox";
+import { listPagesWithDrafts } from "./draft-journals";
+import { isOfflineEditingEnabled } from "./offline-editing-settings";
+import { isExplicitLogoutInProgress } from "./logout-exit";
 import {
   defaultOwnerStorage,
   forgetOfflineDataOwner,
+  forgetPendingRecovery,
+  PENDING_RECOVERY_KEY,
   readOfflineDataOwnerHint,
   type StorageLike,
 } from "./owner-hint";
 
 export {
   OFFLINE_DATA_OWNER_KEY,
+  PENDING_RECOVERY_KEY,
   forgetOfflineDataOwner,
   readOfflineDataOwnerHint,
   rememberOfflineDataOwner,
 } from "./owner-hint";
 export type { StorageLike } from "./owner-hint";
-
-export const PENDING_RECOVERY_KEY = "docmost.offline.pending-recovery";
 
 export interface PendingRecoveryPage {
   pageId: string;
@@ -137,34 +142,48 @@ export function readPendingRecovery(
 export function clearPendingRecovery(
   storage: StorageLike | null = defaultStorage(),
 ): void {
+  forgetPendingRecovery(storage);
+}
+
+/** The stored notice as written; undefined when storage cannot be read. */
+function readRawPendingRecovery(
+  storage: StorageLike | null,
+): string | null | undefined {
   try {
-    storage?.removeItem(PENDING_RECOVERY_KEY);
+    return storage ? storage.getItem(PENDING_RECOVERY_KEY) : undefined;
   } catch {
-    /* nothing to do */
+    return undefined;
   }
 }
 
+/** Returns what was stored, or undefined when nothing could be. */
 function writePendingRecovery(
   notice: PendingRecoveryNotice,
   storage: StorageLike | null,
-): void {
+): string | undefined {
   try {
-    storage?.setItem(PENDING_RECOVERY_KEY, JSON.stringify(notice));
+    const value = JSON.stringify(notice);
+    storage?.setItem(PENDING_RECOVERY_KEY, value);
+    return storage ? value : undefined;
   } catch {
     // The data is still preserved and still stamped; only the announcement is
     // lost. **Nothing downstream keys off this note** — that was the third of
     // the three leaks, where consuming the note was mistaken for settling the
     // data. See `data-ownership.ts`.
+    return undefined;
   }
 }
 
 export interface SessionExpiryDeps {
   readDirtyPages?: () => Promise<DirtyPagesRead>;
   readUploadOutbox?: () => Promise<UploadOutboxRead>;
+  /** Pages with drafts in this user's upstream journals; null if unlistable. */
+  listDraftPages?: (userId: string) => Promise<string[] | null>;
   setOfflineDataOwner?: (ownerUserId: string) => Promise<boolean>;
   clearOfflineData?: (deps?: ClearOfflineDataDeps) => Promise<void>;
   storage?: StorageLike | null;
   now?: () => number;
+  explicitLogoutInProgress?: () => boolean;
 }
 
 /**
@@ -180,11 +199,17 @@ export async function clearOfflineDataOnSessionExpiry(
   const {
     readDirtyPages: read = readDirtyPages,
     readUploadOutbox: readOutbox = readUploadOutbox,
+    listDraftPages = (userId) =>
+      listPagesWithDrafts(userId, { includeUnreadable: false }),
     setOfflineDataOwner: stampOwner = setOfflineDataOwner,
     clearOfflineData: clear = clearOfflineData,
     storage = defaultStorage(),
     now = Date.now,
+    explicitLogoutInProgress = isExplicitLogoutInProgress,
   } = deps;
+
+  // The logout's own erase runs instead; nothing here may outlive it.
+  if (explicitLogoutInProgress()) return;
 
   const eraseEverything = async () => {
     clearPendingRecovery(storage);
@@ -200,6 +225,35 @@ export async function clearOfflineDataOnSessionExpiry(
     await eraseEverything();
     return;
   }
+
+  // Upstream's journals are kept on every 401 path, so they are announced even
+  // when the fork itself preserves nothing — but only with the switch on, since
+  // only background sync sends them without the user reopening each page.
+  // Listed in parallel and never awaited before the cleanup or the fork's own
+  // notice: a slow or hung listing may only cost its own addition.
+  const draftPageIds = isOfflineEditingEnabled(storage)
+    ? listDraftPages(ownerUserId).catch(() => null)
+    : Promise.resolve(null);
+  const announce = async (pages: PendingRecoveryPage[], uploads: number) => {
+    const write = () =>
+      writePendingRecovery({ at: now(), ownerUserId, pages, uploads }, storage);
+    clearPendingRecovery(storage);
+    const first = pages.length > 0 || uploads > 0 ? write() : null;
+    const listed = new Set(pages.map((page) => page.pageId));
+    const before = pages.length;
+    for (const pageId of (await draftPageIds) ?? []) {
+      if (!listed.has(pageId)) pages.push({ pageId });
+      listed.add(pageId);
+    }
+    // Only over our own first write (or its absence): a notice dropped or
+    // replaced meanwhile, by a logout or a sign-in, must stay that way.
+    if (
+      pages.length > before &&
+      first !== undefined &&
+      readRawPendingRecovery(storage) === first
+    )
+      write();
+  };
 
   let pending: DirtyPagesRead;
   try {
@@ -223,7 +277,9 @@ export async function clearOfflineDataOnSessionExpiry(
     // Nothing on this device that the server does not already have. There is
     // no work to protect, so the privacy answer wins outright: the logout path,
     // minus upstream's per-user drafts.
-    await eraseEverything();
+    // Not sequenced after the erase: `clearOfflineData` drops the notice
+    // before its first await, so the journal notice may land any time after.
+    await Promise.all([eraseEverything(), announce([], 0)]);
     return;
   }
 
@@ -260,19 +316,14 @@ export async function clearOfflineDataOnSessionExpiry(
     keepUserDraftDatabases: true,
   });
 
-  writePendingRecovery(
-    {
-      at: now(),
-      ownerUserId,
-      pages: records.map((record) => ({
-        pageId: record.pageId,
-        title: record.link?.title,
-      })),
-      // Counted only when the outbox could be read; an unreadable outbox is
-      // preserved but cannot honestly be counted, and the notice must never
-      // claim uploads that may not exist.
-      uploads: outbox.readable ? outbox.records.length : 0,
-    },
-    storage,
+  await announce(
+    records.map((record) => ({
+      pageId: record.pageId,
+      title: record.link?.title,
+    })),
+    // Counted only when the outbox could be read; an unreadable outbox is
+    // preserved but cannot honestly be counted, and the notice must never
+    // claim uploads that may not exist.
+    outbox.readable ? outbox.records.length : 0,
   );
 }

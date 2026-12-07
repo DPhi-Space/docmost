@@ -31,11 +31,16 @@ export function legacyDocumentName(pageId: string): string {
 /**
  * Opens a database only if it already exists; resolves null when it did not.
  * The creating upgrade is aborted, and the empty database some implementations
- * keep behind anyway is deleted. Only for names nothing else creates any more.
+ * keep behind anyway is deleted unless `removeShell` is false.
+ *
+ * Pass false for a name the editor may be creating at the same moment: the
+ * deletion would queue behind the editor's open and later delete its journal.
+ * The kept shell is at version 0, which the editor's open upgrades normally.
  */
 function openExisting(
   idb: IDBFactory,
   name: string,
+  removeShell = true,
 ): Promise<IDBDatabase | null> {
   return new Promise((resolve, reject) => {
     let created: IDBDatabase | null = null;
@@ -50,29 +55,13 @@ function openExisting(
       event.preventDefault();
       if (!created) return resolve(null);
       created.close();
+      if (!removeShell) return resolve(null);
       const done = () => resolve(null);
       const removal = idb.deleteDatabase(name);
       removal.onsuccess = removal.onerror = done;
       // Blocked only until the aborted connection has closed.
       setTimeout(done, 1_000);
     };
-  });
-}
-
-/**
- * Opens a draft journal, creating upstream's empty layout if it does not exist
- * yet: aborting the creation could leave an unusable database behind on some
- * implementations, and an empty journal is what the editor creates anyway.
- */
-function openJournal(idb: IDBFactory, name: string): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = idb.open(name);
-    request.onupgradeneeded = () => {
-      request.result.createObjectStore("updates", { autoIncrement: true });
-      request.result.createObjectStore("custom");
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
   });
 }
 
@@ -86,18 +75,21 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
 /**
  * Does this journal hold an edit the server has not acknowledged?
  *
- * An unreadable journal answers true: the session that follows will fail and
- * be retried, which is better than forgetting a page that may hold work.
+ * An unreadable journal answers `unreadable` (true unless overridden): the
+ * session that follows will fail and be retried, which is better than
+ * forgetting a page that may hold work.
  */
 export async function journalHasDrafts(
   name: string,
   idb: IDBFactory = indexedDB,
+  unreadable = true,
 ): Promise<boolean> {
   if (failedPageWrites.read(name).size > 0) return true;
   let db: IDBDatabase | null = null;
   try {
-    db = await openJournal(idb, name);
-    if (!db.objectStoreNames.contains("custom")) return false;
+    // Never created here: a journal deleted since it was listed stays deleted.
+    db = await openExisting(idb, name, false);
+    if (!db?.objectStoreNames.contains("custom")) return false;
     const keys = await result(
       db.transaction("custom").objectStore("custom").getAllKeys(DRAFT_RANGE()),
     );
@@ -105,7 +97,7 @@ export async function journalHasDrafts(
       (key) => Array.isArray(key) && key[1] !== UNREPLAYABLE_OWNER,
     );
   } catch {
-    return true;
+    return unreadable;
   } finally {
     db?.close();
   }
@@ -118,6 +110,11 @@ export interface ListPagesOptions {
    * (`indexedDB.databases()` is missing before Firefox 126).
    */
   knownPageIds?: () => readonly string[];
+  /**
+   * Whether a journal that cannot be read is listed. Background sync lists it
+   * (a failed push is retried); a user-facing count must not.
+   */
+  includeUnreadable?: boolean;
 }
 
 /**
@@ -126,7 +123,11 @@ export interface ListPagesOptions {
  */
 export async function listPagesWithDrafts(
   userId: string,
-  { idb = globalThis.indexedDB, knownPageIds }: ListPagesOptions = {},
+  {
+    idb = globalThis.indexedDB,
+    knownPageIds,
+    includeUnreadable = true,
+  }: ListPagesOptions = {},
 ): Promise<string[] | null> {
   if (!userId || !idb) return null;
   let pageIds: string[];
@@ -151,7 +152,8 @@ export async function listPagesWithDrafts(
   pageIds = pageIds.filter((pageId) => pageId.length > 0 && !pageId.includes("."));
   const withDrafts: string[] = [];
   for (const pageId of pageIds) {
-    if (await journalHasDrafts(draftJournalName(pageId, userId), idb))
+    const name = draftJournalName(pageId, userId);
+    if (await journalHasDrafts(name, idb, includeUnreadable))
       withDrafts.push(pageId);
   }
   return withDrafts;

@@ -37,6 +37,18 @@
  * AGENTS.md rather than hidden.
  */
 
+let explicitLogoutStarted = false;
+
+/**
+ * True once this document has begun an explicit logout. Never reset: the exit
+ * ends in a full-page navigation, and any 401 before it (the logout request
+ * itself, on an already-expired session) must not run the session-expiry path,
+ * which would preserve work and write a notice after the logout erased it.
+ */
+export function isExplicitLogoutInProgress(): boolean {
+  return explicitLogoutStarted;
+}
+
 export interface LogoutExitDeps {
   /** `POST /api/auth/logout` — revokes the session and clears the cookie. */
   serverLogout: () => Promise<unknown>;
@@ -61,6 +73,7 @@ export interface LogoutExitDeps {
  */
 export async function performLogoutExit(deps: LogoutExitDeps): Promise<void> {
   const log = deps.log ?? (() => {});
+  explicitLogoutStarted = true;
 
   let serverLoggedOut = false;
   try {

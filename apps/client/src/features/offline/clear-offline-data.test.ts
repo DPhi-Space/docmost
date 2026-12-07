@@ -9,6 +9,7 @@ import {
   pageDatabaseNamesFromQueryCache,
   runtimeCachesToDelete,
 } from "./clear-offline-data";
+import { PENDING_RECOVERY_KEY } from "./owner-hint";
 
 // `persisted-store` opens a real IndexedDB connection at import time (idb-keyval
 // `createStore`), which jsdom has no implementation for. The defaults it
@@ -249,6 +250,14 @@ describe("clearOfflineData", () => {
     await run({ indexedDB: null, caches: null });
 
     expect(order).toEqual(["stop", "delete"]);
+  });
+
+  it("drops a previous session expiry's login-page notice", async () => {
+    localStorage.setItem(PENDING_RECOVERY_KEY, "{}");
+
+    await run({ indexedDB: null, caches: null });
+
+    expect(localStorage.getItem(PENDING_RECOVERY_KEY)).toBeNull();
   });
 
   it("deletes only page databases from the enumerated list", async () => {

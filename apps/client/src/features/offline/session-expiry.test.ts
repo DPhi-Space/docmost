@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearOfflineDataOnSessionExpiry,
   clearPendingRecovery,
@@ -24,6 +24,12 @@ import {
   type DirtyPagesRead,
 } from "./dirty-pages";
 import type { UploadOutboxRecord } from "./upload-outbox";
+import { listPagesWithDrafts } from "./draft-journals";
+import { OFFLINE_EDITING_STORAGE_KEY } from "./offline-editing-settings";
+
+vi.mock("./draft-journals", () => ({
+  listPagesWithDrafts: vi.fn(async () => []),
+}));
 
 function memoryStorage(seed: Record<string, string> = {}): StorageLike & {
   map: Map<string, string>;
@@ -112,6 +118,7 @@ describe("clearOfflineDataOnSessionExpiry", () => {
     clearOfflineDataOnSessionExpiry({
       readDirtyPages: async () => pending,
       readUploadOutbox: async () => ({ readable: true, records: [] }),
+      listDraftPages: async () => [],
       setOfflineDataOwner: stampOwner,
       clearOfflineData: clear,
       storage,
@@ -404,6 +411,240 @@ describe("clearOfflineDataOnSessionExpiry", () => {
       pages: [{ pageId: "p1", title: "Notes" }],
       uploads: 0,
     });
+  });
+
+  describe("pages held only in upstream's draft journals", () => {
+    const JOURNALS_ON = { ...OWNED, [OFFLINE_EDITING_STORAGE_KEY]: "true" };
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    it("are announced when the fork itself preserves nothing", async () => {
+      const storage = memoryStorage(JOURNALS_ON);
+      const listedFor: string[] = [];
+
+      await run(storage, { readable: true, records: [] }, {
+        listDraftPages: async (userId) => {
+          listedFor.push(userId);
+          return ["p3"];
+        },
+      });
+
+      expect(listedFor).toEqual(["user-1"]);
+      // Nothing of the fork's is preserved: still the logout path otherwise.
+      expect(cleared).toEqual([{ keepUserDraftDatabases: true }]);
+      expect(stamped).toEqual([]);
+      expect(readPendingRecovery(storage)).toEqual({
+        at: 1234,
+        ownerUserId: "user-1",
+        pages: [{ pageId: "p3" }],
+        uploads: 0,
+      });
+    });
+
+    it("are not listed with the offline-editing switch off", async () => {
+      // Nothing would send them without the user reopening each page.
+      const storage = memoryStorage(OWNED);
+      let listed = false;
+
+      await run(storage, { readable: true, records: [] }, {
+        listDraftPages: async () => {
+          listed = true;
+          return ["p3"];
+        },
+      });
+
+      expect(listed).toBe(false);
+      expect(readPendingRecovery(storage)).toBeNull();
+    });
+
+    it("are listed once beside the registry's, which keep their titles", async () => {
+      const storage = memoryStorage(JOURNALS_ON);
+
+      await run(storage, { readable: true, records: [record("p1", "Notes")] }, {
+        listDraftPages: async () => ["p1", "p2", "p2"],
+      });
+
+      expect(readPendingRecovery(storage)?.pages).toEqual([
+        { pageId: "p1", title: "Notes" },
+        { pageId: "p2" },
+      ]);
+    });
+
+    it("are not claimed when the journals cannot be listed", async () => {
+      for (const listDraftPages of [
+        async () => null,
+        async () => {
+          throw new Error("indexeddb gone");
+        },
+      ]) {
+        const storage = memoryStorage(JOURNALS_ON);
+
+        await run(storage, { readable: true, records: [] }, { listDraftPages });
+
+        expect(readPendingRecovery(storage)).toBeNull();
+      }
+    });
+
+    it("are not listed without a provable owner", async () => {
+      const storage = memoryStorage({
+        [OFFLINE_EDITING_STORAGE_KEY]: "true",
+      });
+      let listed = false;
+
+      await run(storage, { readable: true, records: [] }, {
+        listDraftPages: async () => {
+          listed = true;
+          return ["p3"];
+        },
+      });
+
+      expect(listed).toBe(false);
+      expect(readPendingRecovery(storage)).toBeNull();
+    });
+
+    it("are not announced when the owner stamp cannot be written", async () => {
+      const storage = memoryStorage(JOURNALS_ON);
+
+      await run(storage, { readable: true, records: [record("p1")] }, {
+        setOfflineDataOwner: async () => false,
+        listDraftPages: async () => ["p3"],
+      });
+
+      expect(readPendingRecovery(storage)).toBeNull();
+    });
+
+    it("never delay the cleanup or the fork's own notice", async () => {
+      const storage = memoryStorage(JOURNALS_ON);
+      let finishListing: (pages: string[]) => void = () => {};
+
+      const done = run(storage, { readable: true, records: [record("p1", "Notes")] }, {
+        listDraftPages: () => new Promise((resolve) => (finishListing = resolve)),
+      });
+      await flush();
+
+      expect(cleared).toHaveLength(1);
+      expect(readPendingRecovery(storage)?.pages).toEqual([
+        { pageId: "p1", title: "Notes" },
+      ]);
+
+      finishListing(["p2"]);
+      await done;
+
+      expect(readPendingRecovery(storage)?.pages).toEqual([
+        { pageId: "p1", title: "Notes" },
+        { pageId: "p2" },
+      ]);
+    });
+
+    it("never delay the erase when the fork preserves nothing", async () => {
+      const storage = memoryStorage({
+        ...JOURNALS_ON,
+        [PENDING_RECOVERY_KEY]: JSON.stringify({
+          at: 1,
+          ownerUserId: "user-1",
+          pages: [{ pageId: "old" }],
+        }),
+      });
+
+      void run(storage, { readable: true, records: [] }, {
+        listDraftPages: () => new Promise(() => {}),
+      });
+      await flush();
+
+      expect(cleared).toEqual([{ keepUserDraftDatabases: true }]);
+      expect(readPendingRecovery(storage)).toBeNull();
+    });
+
+    it("do not resurrect a notice dropped before the listing resolved", async () => {
+      const storage = memoryStorage(JOURNALS_ON);
+      let finishListing: (pages: string[]) => void = () => {};
+
+      const done = run(storage, { readable: true, records: [record("p1")] }, {
+        listDraftPages: () => new Promise((resolve) => (finishListing = resolve)),
+      });
+      await flush();
+      expect(readPendingRecovery(storage)).not.toBeNull();
+
+      clearPendingRecovery(storage);
+      finishListing(["p2"]);
+      await done;
+
+      expect(readPendingRecovery(storage)).toBeNull();
+    });
+
+    it("do not overwrite a notice written meanwhile when the fork kept nothing", async () => {
+      const storage = memoryStorage(JOURNALS_ON);
+      let finishListing: (pages: string[]) => void = () => {};
+      const other = JSON.stringify({
+        at: 9,
+        ownerUserId: "user-2",
+        pages: [{ pageId: "theirs" }],
+      });
+
+      const done = run(storage, { readable: true, records: [] }, {
+        listDraftPages: () => new Promise((resolve) => (finishListing = resolve)),
+      });
+      await flush();
+      storage.setItem(PENDING_RECOVERY_KEY, other);
+      finishListing(["p3"]);
+      await done;
+
+      expect(storage.map.get(PENDING_RECOVERY_KEY)).toBe(other);
+    });
+
+    it("replace a stale notice rather than adding to it", async () => {
+      const storage = memoryStorage({
+        ...JOURNALS_ON,
+        [PENDING_RECOVERY_KEY]: JSON.stringify({
+          at: 1,
+          ownerUserId: "user-1",
+          pages: [{ pageId: "old" }],
+        }),
+      });
+
+      await run(storage, { readable: true, records: [] }, {
+        listDraftPages: async () => ["p3"],
+      });
+
+      expect(readPendingRecovery(storage)?.pages).toEqual([{ pageId: "p3" }]);
+    });
+
+    it("are listed by default without counting unreadable journals", async () => {
+      const storage = memoryStorage(JOURNALS_ON);
+
+      await clearOfflineDataOnSessionExpiry({
+        readDirtyPages: async () => ({ readable: true, records: [] }),
+        readUploadOutbox: async () => ({ readable: true, records: [] }),
+        clearOfflineData: clear,
+        storage,
+      });
+
+      expect(listPagesWithDrafts).toHaveBeenCalledWith("user-1", {
+        includeUnreadable: false,
+      });
+    });
+  });
+
+  it("does nothing during an explicit logout, whose own erase runs instead", async () => {
+    // A logout on an already-expired session answers 401, which lands here.
+    const storage = memoryStorage({
+      ...OWNED,
+      [OFFLINE_EDITING_STORAGE_KEY]: "true",
+    });
+    let listed = false;
+
+    await run(storage, { readable: true, records: [record("p1", "Notes")] }, {
+      explicitLogoutInProgress: () => true,
+      listDraftPages: async () => {
+        listed = true;
+        return ["p2"];
+      },
+    });
+
+    expect(cleared).toEqual([]);
+    expect(stamped).toEqual([]);
+    expect(listed).toBe(false);
+    expect(readPendingRecovery(storage)).toBeNull();
+    expect(readOfflineDataOwnerHint(storage)).toBe("user-1");
   });
 
   it("drops the owner hint when it erases", async () => {
