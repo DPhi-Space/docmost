@@ -174,6 +174,113 @@ function writePendingRecovery(
   }
 }
 
+/**
+ * "A session expired here and its cleanup has not finished."
+ *
+ * `redirectToLogin` cannot await the cleanup: it navigates at once, and the
+ * navigation kills the run. Without this the login page restored the cached
+ * `currentUser`, `useRedirectIfAuthenticated` sent the user back to the page,
+ * which answered 401 again: a reload loop in which no cleanup ever finished.
+ * While the marker is set the persister restores nothing and resumes the
+ * cleanup instead; only a completed run removes it.
+ */
+export const SESSION_EXPIRY_PENDING_KEY = "docmost.offline.session-expiry-pending";
+
+let running: Promise<void> | null = null;
+let expiredInThisDocument = false;
+const settledListeners = new Set<() => void>();
+
+export function isSessionExpiryPending(
+  storage: StorageLike | null = defaultStorage(),
+): boolean {
+  try {
+    return storage?.getItem(SESSION_EXPIRY_PENDING_KEY) != null;
+  } catch {
+    return false;
+  }
+}
+
+function setSessionExpiryPending(storage: StorageLike | null, pending: boolean) {
+  try {
+    if (pending) storage?.setItem(SESSION_EXPIRY_PENDING_KEY, String(Date.now()));
+    else storage?.removeItem(SESSION_EXPIRY_PENDING_KEY);
+  } catch {
+    /* nothing to do */
+  }
+}
+
+/** The 401 path: marks the expiry synchronously, then cleans up. */
+export function beginSessionExpiry(deps: SessionExpiryDeps = {}): Promise<void> {
+  const {
+    storage = defaultStorage(),
+    explicitLogoutInProgress = isExplicitLogoutInProgress,
+  } = deps;
+  if (explicitLogoutInProgress()) return Promise.resolve();
+  expiredInThisDocument = true;
+  setSessionExpiryPending(storage, true);
+  return runSessionExpiry(deps);
+}
+
+/**
+ * Finishes a cleanup that an earlier document's navigation cut short.
+ *
+ * Leaves query-cache persistence on: this document restored nothing, so it
+ * holds nothing of the expired session to write back, and a user who signs in
+ * here must still get an offline cache.
+ */
+export function resumeSessionExpiry(deps: SessionExpiryDeps = {}): Promise<void> {
+  const { clearOfflineData: clear = clearOfflineData } = deps;
+  return runSessionExpiry({
+    ...deps,
+    clearOfflineData: (options) =>
+      clear({ ...options, stopPersistingQueryCache: () => {} }),
+  });
+}
+
+// One run per document: a second 401, or the boot resume meeting one, joins it.
+function runSessionExpiry(deps: SessionExpiryDeps): Promise<void> {
+  const { storage = defaultStorage() } = deps;
+  running ??= clearOfflineDataOnSessionExpiry(deps).then(
+    () => {
+      running = null;
+      setSessionExpiryPending(storage, false);
+      for (const listener of settledListeners) listener();
+    },
+    () => {
+      running = null;
+    },
+  );
+  return running;
+}
+
+/** The run in flight in this document, if any; never rejects. */
+export function whenSessionExpirySettled(): Promise<void> {
+  return running ?? Promise.resolve();
+}
+
+/** Called after each completed run; the login-page notice re-reads on it. */
+export function onSessionExpirySettled(listener: () => void): () => void {
+  settledListeners.add(listener);
+  return () => settledListeners.delete(listener);
+}
+
+/**
+ * The server has confirmed a signed-in user, so a marker left by an earlier
+ * document is stale. One set by a 401 in this document is not: that run may
+ * still be cut short by its navigation.
+ */
+export function acknowledgeAuthenticatedSession(
+  storage: StorageLike | null = defaultStorage(),
+): void {
+  if (!expiredInThisDocument) setSessionExpiryPending(storage, false);
+}
+
+export function resetSessionExpiryForTests(): void {
+  running = null;
+  expiredInThisDocument = false;
+  settledListeners.clear();
+}
+
 export interface SessionExpiryDeps {
   readDirtyPages?: () => Promise<DirtyPagesRead>;
   readUploadOutbox?: () => Promise<UploadOutboxRead>;
@@ -235,8 +342,11 @@ export async function clearOfflineDataOnSessionExpiry(
     ? listDraftPages(ownerUserId).catch(() => null)
     : Promise.resolve(null);
   const announce = async (pages: PendingRecoveryPage[], uploads: number) => {
+    // A logout begun meanwhile has erased the work this would announce.
     const write = () =>
-      writePendingRecovery({ at: now(), ownerUserId, pages, uploads }, storage);
+      explicitLogoutInProgress()
+        ? undefined
+        : writePendingRecovery({ at: now(), ownerUserId, pages, uploads }, storage);
     clearPendingRecovery(storage);
     const first = pages.length > 0 || uploads > 0 ? write() : null;
     const listed = new Set(pages.map((page) => page.pageId));
@@ -279,7 +389,22 @@ export async function clearOfflineDataOnSessionExpiry(
     // minus upstream's per-user drafts.
     // Not sequenced after the erase: `clearOfflineData` drops the notice
     // before its first await, so the journal notice may land any time after.
-    await Promise.all([eraseEverything(), announce([], 0)]);
+    // The hint goes last: a run cut short here is resumed on the next boot,
+    // which needs it to list the journals it announces.
+    await Promise.all([
+      clear({ keepUserDraftDatabases: true, forgetOwnerHint: () => {} }),
+      announce([], 0),
+    ]);
+    // Journal drafts are preserved work too: keep the hint and stamp the owner
+    // (after the erase, which clears the stamp's store), so a later run — the
+    // login page's own 401 — re-announces them instead of erasing the notice.
+    const journalsHoldWork = ((await draftPageIds) ?? []).length > 0;
+    if (
+      !journalsHoldWork ||
+      explicitLogoutInProgress() ||
+      !(await stampOwner(ownerUserId))
+    )
+      forgetOfflineDataOwner(storage);
     return;
   }
 
@@ -290,6 +415,7 @@ export async function clearOfflineDataOnSessionExpiry(
   const preserveAllPages = !pending.readable;
   const records = pending.readable ? pending.records : [];
 
+  if (explicitLogoutInProgress()) return;
   // Stamped *before* anything is erased, so a browser that dies mid-cleanup is
   // left holding data that is attributable rather than anonymous.
   if (!(await stampOwner(ownerUserId))) {

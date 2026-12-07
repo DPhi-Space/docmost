@@ -25,6 +25,7 @@ import {
   sanitizeRestoredClient,
   shouldDehydrateQuery,
 } from "./persistence-policy";
+import { isSessionExpiryPending, resumeSessionExpiry } from "./session-expiry";
 
 // Runs on import, i.e. before `main.tsx` renders and therefore before the first
 // query observer mounts — which is the only moment at which the initial value is
@@ -88,6 +89,13 @@ const persister: Persister = {
     isSnapshotWorthPersisting(client)
       ? storagePersister.persistClient(client)
       : undefined,
+  // An expired session's cleanup was cut short: this cache is about to be
+  // erased, and its `currentUser` would bounce the login page straight back.
+  restoreClient: async () => {
+    if (!isSessionExpiryPending()) return storagePersister.restoreClient();
+    void resumeSessionExpiry();
+    return undefined;
+  },
 };
 
 export const offlinePersistOptions = {

@@ -31,7 +31,12 @@ import { startPendingRewriteWatcher } from "./pending-node-rewrite";
 import { whenServerReachable } from "./reachability";
 import { createResyncManager, type ResyncManager } from "./resync-manager";
 import { resetResyncState } from "./resync-state";
-import { clearPendingRecovery, rememberOfflineDataOwner } from "./session-expiry";
+import {
+  acknowledgeAuthenticatedSession,
+  clearPendingRecovery,
+  rememberOfflineDataOwner,
+  whenSessionExpirySettled,
+} from "./session-expiry";
 
 /**
  * Who is *actually* signed in, asked of the server.
@@ -63,9 +68,12 @@ import { clearPendingRecovery, rememberOfflineDataOwner } from "./session-expiry
  */
 async function resolveCurrentUserId(
   queryClient: ReturnType<typeof useQueryClient>,
-): Promise<string | null> {
-  const cached = () =>
-    queryClient.getQueryData<ICurrentUser>(["currentUser"])?.user?.id ?? null;
+): Promise<{ userId: string | null; serverConfirmed: boolean }> {
+  const cached = () => ({
+    userId:
+      queryClient.getQueryData<ICurrentUser>(["currentUser"])?.user?.id ?? null,
+    serverConfirmed: false,
+  });
 
   /**
    * Asking while offline is pointless and the answer is knowable: nobody can
@@ -83,7 +91,8 @@ async function resolveCurrentUserId(
 
   try {
     const me = await getMyInfo();
-    return me?.user?.id ?? null;
+    const userId = me?.user?.id ?? null;
+    return { userId, serverConfirmed: userId !== null };
   } catch {
     /**
      * **No fallback to the cache here.** Online, the server is the only
@@ -97,7 +106,7 @@ async function resolveCurrentUserId(
      * Refusing costs nothing here: nothing is erased, the readers stay closed,
      * and the next mount asks again.
      */
-    return null;
+    return { userId: null, serverConfirmed: false };
   }
 }
 
@@ -116,7 +125,10 @@ export function useOfflineDataOwnership(): void {
     let cancelled = false;
 
     void (async () => {
-      const userId = await resolveCurrentUserId(queryClient);
+      const { userId, serverConfirmed } = await resolveCurrentUserId(queryClient);
+      // A session-expiry run still in flight here may yet stamp its owner or
+      // write its notice; both must land before reconcile decides.
+      await whenSessionExpirySettled();
       if (cancelled) return;
 
       if (!userId) {
@@ -124,6 +136,10 @@ export function useOfflineDataOwnership(): void {
         void reconcileOfflineDataOwnership(null);
         return;
       }
+
+      // A session-expiry marker an earlier document left behind would
+      // otherwise skip restoring this user's cache on every boot.
+      if (serverConfirmed) acknowledgeAuthenticatedSession();
 
       const outcome = await reconcileOfflineDataOwnership(userId);
       if (cancelled || outcome === "deferred") return;

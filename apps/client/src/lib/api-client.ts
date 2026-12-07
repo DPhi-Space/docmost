@@ -5,7 +5,7 @@ import {
   isHtmlApiResponse,
 } from "@/lib/api-response-guard.ts";
 import { isCloud } from "@/lib/config.ts";
-import { clearOfflineDataOnSessionExpiry } from "@/features/offline/session-expiry";
+import { beginSessionExpiry } from "@/features/offline/session-expiry";
 import {
   reportNetworkFailure,
   reportNetworkSuccess,
@@ -123,15 +123,16 @@ api.interceptors.response.use(
 function redirectToLogin() {
   // The *session* is over; the **user has not left this machine**. That is the
   // whole difference between this and `handleLogout`, and it is why this path
-  // calls `clearOfflineDataOnSessionExpiry()` rather than `clearOfflineData()`:
+  // ends in `clearOfflineDataOnSessionExpiry()` rather than `clearOfflineData()`:
   // a 401 must not destroy offline edits that exist nowhere else. See the file
   // comment in `session-expiry.ts` before collapsing these two back together.
   //
   // No query client is available outside React context, but the full-page
   // navigation below drops the in-memory cache anyway, and persistence is
   // switched off before the on-disk copy is erased so nothing can be written
-  // back.
-  void clearOfflineDataOnSessionExpiry();
+  // back. The navigation usually cuts the cleanup short; the marker it writes
+  // first makes the next boot skip restoring this cache and finish the job.
+  void beginSessionExpiry();
 
   const exemptPaths = [
     APP_ROUTE.AUTH.LOGIN,

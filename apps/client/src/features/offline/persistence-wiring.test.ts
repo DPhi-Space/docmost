@@ -20,8 +20,15 @@ vi.mock("./persisted-store", () => ({
   queryCacheStorage: storage,
 }));
 
+const sessionExpiry = vi.hoisted(() => ({ resumeSessionExpiry: vi.fn() }));
+vi.mock("./session-expiry", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./session-expiry")>()),
+  resumeSessionExpiry: sessionExpiry.resumeSessionExpiry,
+}));
+
 import { offlinePersistOptions } from "./persistence";
 import { shouldDehydrateQuery } from "./persistence-policy";
+import { SESSION_EXPIRY_PENDING_KEY } from "./session-expiry";
 
 describe("offlinePersistOptions", () => {
   it("busts on the build id, not the package version alone", () => {
@@ -65,5 +72,31 @@ describe("offlinePersistOptions", () => {
     const restored = await offlinePersistOptions.persister.restoreClient();
 
     expect(restored?.clientState.queries).toEqual([good]);
+  });
+
+  it("restores nothing while an expired session's cleanup is pending, and resumes it", async () => {
+    // The restored `currentUser` is what sent the login page back to the page
+    // that had just answered 401, in a loop that never let the cleanup finish.
+    localStorage.setItem(SESSION_EXPIRY_PENDING_KEY, "1");
+    storage.getItem.mockClear();
+    try {
+      const restored = await offlinePersistOptions.persister.restoreClient();
+
+      expect(restored).toBeUndefined();
+      expect(storage.getItem).not.toHaveBeenCalled();
+      expect(sessionExpiry.resumeSessionExpiry).toHaveBeenCalledOnce();
+    } finally {
+      localStorage.removeItem(SESSION_EXPIRY_PENDING_KEY);
+    }
+  });
+
+  it("restores as usual with no cleanup pending", async () => {
+    sessionExpiry.resumeSessionExpiry.mockClear();
+    storage.getItem.mockClear();
+
+    await offlinePersistOptions.persister.restoreClient();
+
+    expect(storage.getItem).toHaveBeenCalled();
+    expect(sessionExpiry.resumeSessionExpiry).not.toHaveBeenCalled();
   });
 });

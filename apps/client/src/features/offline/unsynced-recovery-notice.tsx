@@ -1,10 +1,10 @@
 /**
  * "Your session expired and some of your work is still only on this device."
  *
- * Rendered on the login page, which is where a 401 puts the user a fraction of
- * a second after `clearOfflineDataOnSessionExpiry()` decides to keep their
- * offline edits. Saying so matters as much as keeping them: a user who thinks
- * the work is gone may clear site data, switch browsers, or simply retype it —
+ * Rendered on the login page, which is where a 401 puts the user while
+ * `clearOfflineDataOnSessionExpiry()` decides to keep their offline edits.
+ * Saying so matters as much as keeping them: a user who thinks the work is
+ * gone may clear site data, switch browsers, or simply retype it —
  * and a user who is *not* told that unpushed work is sitting on a machine they
  * are walking away from has been told something less than the truth.
  *
@@ -12,17 +12,22 @@
  * expired with everything already pushed.
  */
 
+import { useEffect, useState } from "react";
 import { Alert, List, Text } from "@mantine/core";
 import { IconCloudUpload } from "@tabler/icons-react";
 import { useTranslation } from "react-i18next";
-import { readPendingRecovery } from "./session-expiry";
+import { onSessionExpirySettled, readPendingRecovery } from "./session-expiry";
 
 export function UnsyncedRecoveryNotice() {
   const { t } = useTranslation();
-  // Read once, at render. The notice is written by a handler that immediately
-  // navigates here, so it is already on disk before this component exists and
-  // cannot change while the login page is open.
-  const notice = readPendingRecovery();
+  // The 401 handler navigates here before its cleanup finishes, so the notice
+  // is usually written by the run this page resumes, after the first render.
+  const [notice, setNotice] = useState(readPendingRecovery);
+  useEffect(() => {
+    const reread = () => setNotice(readPendingRecovery());
+    reread();
+    return onSessionExpirySettled(reread);
+  }, []);
   if (!notice) return null;
 
   return (

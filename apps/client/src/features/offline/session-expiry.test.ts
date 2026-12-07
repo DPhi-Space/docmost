@@ -131,7 +131,9 @@ describe("clearOfflineDataOnSessionExpiry", () => {
 
     await run(storage, { readable: true, records: [] });
 
-    expect(cleared).toEqual([{ keepUserDraftDatabases: true }]);
+    expect(cleared).toEqual([
+      { keepUserDraftDatabases: true, forgetOwnerHint: expect.any(Function) },
+    ]);
     expect(stamped).toEqual([]);
     expect(storage.map.get(PENDING_RECOVERY_KEY)).toBeUndefined();
   });
@@ -429,9 +431,13 @@ describe("clearOfflineDataOnSessionExpiry", () => {
       });
 
       expect(listedFor).toEqual(["user-1"]);
-      // Nothing of the fork's is preserved: still the logout path otherwise.
-      expect(cleared).toEqual([{ keepUserDraftDatabases: true }]);
-      expect(stamped).toEqual([]);
+      // Nothing of the fork's is preserved: still the logout path otherwise,
+      // except that the journals' owner is kept and stamped.
+      expect(cleared).toEqual([
+        { keepUserDraftDatabases: true, forgetOwnerHint: expect.any(Function) },
+      ]);
+      expect(stamped).toEqual(["user-1"]);
+      expect(readOfflineDataOwnerHint(storage)).toBe("user-1");
       expect(readPendingRecovery(storage)).toEqual({
         at: 1234,
         ownerUserId: "user-1",
@@ -550,7 +556,9 @@ describe("clearOfflineDataOnSessionExpiry", () => {
       });
       await flush();
 
-      expect(cleared).toEqual([{ keepUserDraftDatabases: true }]);
+      expect(cleared).toEqual([
+        { keepUserDraftDatabases: true, forgetOwnerHint: expect.any(Function) },
+      ]);
       expect(readPendingRecovery(storage)).toBeNull();
     });
 

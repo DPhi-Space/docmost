@@ -41,6 +41,9 @@ import {
 import {
   OFFLINE_DATA_OWNER_KEY,
   PENDING_RECOVERY_KEY,
+  resetSessionExpiryForTests,
+  resumeSessionExpiry,
+  SESSION_EXPIRY_PENDING_KEY,
 } from "./session-expiry";
 
 const USER = { user: { id: "user-1" } };
@@ -68,6 +71,8 @@ describe("useOfflineDataOwnership", () => {
     });
     localStorage.removeItem(OFFLINE_DATA_OWNER_KEY);
     localStorage.removeItem(PENDING_RECOVERY_KEY);
+    localStorage.removeItem(SESSION_EXPIRY_PENDING_KEY);
+    resetSessionExpiryForTests();
   });
 
   it("reconciles on sign-in", async () => {
@@ -269,6 +274,69 @@ describe("useOfflineDataOwnership", () => {
     );
 
     expect(localStorage.getItem(PENDING_RECOVERY_KEY)).toBe(notice);
+  });
+
+  it("clears a stale session-expiry marker once the server confirms the user", async () => {
+    // Left set, it would skip restoring this user's cache on every boot.
+    localStorage.setItem(SESSION_EXPIRY_PENDING_KEY, "1");
+
+    renderHook(() => useOfflineDataOwnership(), { wrapper: wrapper(USER) });
+
+    await waitFor(() =>
+      expect(localStorage.getItem(SESSION_EXPIRY_PENDING_KEY)).toBeNull(),
+    );
+  });
+
+  it("keeps the session-expiry marker when the user comes only from the cache", async () => {
+    // Offline the cached user is trusted for ownership, but it is not proof
+    // that the expired session was replaced by a live one.
+    Object.defineProperty(window.navigator, "onLine", {
+      value: false,
+      configurable: true,
+    });
+    localStorage.setItem(SESSION_EXPIRY_PENDING_KEY, "1");
+
+    renderHook(() => useOfflineDataOwnership(), { wrapper: wrapper(USER) });
+    await waitFor(() =>
+      expect(dirtyPages.setOfflineDataOwner).toHaveBeenCalledWith("user-1"),
+    );
+
+    expect(localStorage.getItem(SESSION_EXPIRY_PENDING_KEY)).toBe("1");
+  });
+
+  it("reconciles only after a session-expiry run in flight has finished", async () => {
+    let finishErase!: () => void;
+    localStorage.setItem(OFFLINE_DATA_OWNER_KEY, "user-1");
+    void resumeSessionExpiry({
+      readDirtyPages: async () => ({ readable: true, records: [] }),
+      readUploadOutbox: async () => ({ readable: true, records: [] }),
+      clearOfflineData: () =>
+        new Promise<void>((resolve) => (finishErase = resolve)),
+    });
+
+    renderHook(() => useOfflineDataOwnership(), { wrapper: wrapper(USER) });
+    await waitFor(() => expect(userService.getMyInfo).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(ownership.reconcileOfflineDataOwnership).not.toHaveBeenCalled();
+
+    finishErase();
+    await waitFor(() =>
+      expect(ownership.reconcileOfflineDataOwnership).toHaveBeenCalledWith(
+        "user-1",
+      ),
+    );
+  });
+
+  it("keeps the session-expiry marker when no user can be identified", async () => {
+    localStorage.setItem(SESSION_EXPIRY_PENDING_KEY, "1");
+    userService.getMyInfo.mockRejectedValue(new Error("401"));
+
+    renderHook(() => useOfflineDataOwnership(), { wrapper: wrapper() });
+    await waitFor(() =>
+      expect(ownership.reconcileOfflineDataOwnership).toHaveBeenCalledWith(null),
+    );
+
+    expect(localStorage.getItem(SESSION_EXPIRY_PENDING_KEY)).toBe("1");
   });
 });
 
