@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import {
   MAX_FILLED_CHARS,
+  MAX_FILLED_NODES,
   substituteTemplateVariables,
 } from './template-variables';
 
@@ -141,6 +142,26 @@ describe('substituteTemplateVariables', () => {
         { [ID.project]: value },
       ),
     ).toThrow('The filled template is too large');
+  });
+
+  it('caps the nodes inserted for multiline values', () => {
+    const content = doc(
+      paragraph(variable(ID.summary, 'Summary', { fieldType: 'multiline' })),
+    );
+    // one text node followed by n - 1 hard breaks
+    const nodes = (n: number) => 'x' + '\n'.repeat(n - 1);
+    expect(
+      substituteTemplateVariables(content, {
+        [ID.summary]: nodes(MAX_FILLED_NODES),
+      }).content[0].content,
+    ).toHaveLength(MAX_FILLED_NODES);
+    expect(() =>
+      substituteTemplateVariables(content, {
+        [ID.summary]: nodes(MAX_FILLED_NODES + 1),
+      }),
+    ).toThrow(
+      'The filled template is too large. Shorten the variable values and try again.',
+    );
   });
 
   it('returns content without variables unchanged and does not mutate its input', () => {

@@ -8,6 +8,11 @@ import {
 
 // Characters inserted across all variable nodes; a repeated variable counts once per node.
 export const MAX_FILLED_CHARS = 1_000_000;
+// Nodes inserted for filled values; each line of a multiline value adds a hardBreak.
+export const MAX_FILLED_NODES = 10_000;
+
+const TOO_LARGE =
+  'The filled template is too large. Shorten the variable values and try again.';
 
 /**
  * Replaces every `templateVariable` node with text. `values` is keyed by the id
@@ -42,6 +47,7 @@ export function substituteTemplateVariables(
   );
   const given = (values ?? {}) as Record<string, string>;
   let filled = 0;
+  let filledNodes = 0;
 
   const fill = (node: JSONContent): JSONContent[] => {
     const field = byName.get(templateVariableNameKey(node.attrs.name));
@@ -58,19 +64,22 @@ export function substituteTemplateVariables(
 
     filled += raw.length;
     if (filled > MAX_FILLED_CHARS) {
-      throw new BadRequestException(
-        'The filled template is too large. Shorten the variable values and try again.',
-      );
+      throw new BadRequestException(TOO_LARGE);
     }
 
     const lines = raw.split(/\r\n|\r|\n/);
-    if (field.fieldType !== 'multiline') {
-      return [text(lines.join(' '), node.marks)];
+    const inserted =
+      field.fieldType !== 'multiline'
+        ? [text(lines.join(' '), node.marks)]
+        : lines.flatMap((line, i) => [
+            ...(i > 0 ? [{ type: 'hardBreak' }] : []),
+            ...(line ? [text(line, node.marks)] : []),
+          ]);
+    filledNodes += inserted.length;
+    if (filledNodes > MAX_FILLED_NODES) {
+      throw new BadRequestException(TOO_LARGE);
     }
-    return lines.flatMap((line, i) => [
-      ...(i > 0 ? [{ type: 'hardBreak' }] : []),
-      ...(line ? [text(line, node.marks)] : []),
-    ]);
+    return inserted;
   };
 
   const visit = (node: JSONContent): JSONContent[] => {
