@@ -1,19 +1,38 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
+import { InjectQueue } from '@nestjs/bullmq';
+import { Queue } from 'bullmq';
+import { v7 as uuid7 } from 'uuid';
 import { TemplateRepo } from '@docmost/db/repos/template/template.repo';
 import { SpaceMemberRepo } from '@docmost/db/repos/space/space-member.repo';
+import { AttachmentRepo } from '@docmost/db/repos/attachment/attachment.repo';
 import { PageService } from '../../page/services/page.service';
+import { AttachmentService } from '../../attachment/services/attachment.service';
 import {
+  Attachment,
   Page,
   Template,
   UpdatableTemplate,
 } from '@docmost/db/types/entity.types';
 import { jsonToText } from 'src/collaboration/collaboration.util';
 import {
+  getAttachmentIds,
+  replaceAttachmentIds,
+} from '../../../common/helpers/prosemirror/utils';
+import { QueueJob, QueueName } from '../../../integrations/queue/constants';
+import {
+  ApplyTemplateDto,
   CreateTemplateDto,
   ListTemplatesDto,
   UpdateTemplateDto,
   UseTemplateDto,
 } from '../dto/template.dto';
+import { substituteTemplateVariables } from '../template-variables';
+
+type FilledTemplate = {
+  content: any;
+  attachments: Attachment[];
+  idMap: Map<string, string>;
+};
 
 @Injectable()
 export class TemplateService {
@@ -21,13 +40,20 @@ export class TemplateService {
     private readonly templateRepo: TemplateRepo,
     private readonly spaceMemberRepo: SpaceMemberRepo,
     private readonly pageService: PageService,
+    private readonly attachmentRepo: AttachmentRepo,
+    private readonly attachmentService: AttachmentService,
+    @InjectQueue(QueueName.ATTACHMENT_QUEUE) private attachmentQueue: Queue,
   ) {}
 
   async list(userId: string, workspaceId: string, dto: ListTemplatesDto) {
     // Spaces the user belongs to (directly or via a group). The repo ORs these
     // with global (spaceId = null) templates and applies the optional filter.
-    const accessibleSpaceIds =
-      await this.spaceMemberRepo.getUserSpaceIds(userId);
+    const accessibleSpaceIds = await this.spaceMemberRepo.getUserSpaceIds(
+      userId,
+      dto.spaceId
+        ? undefined
+        : { excludeArchived: true, keepArchivedSpaceId: dto.currentSpaceId },
+    );
 
     return this.templateRepo.findTemplates(
       workspaceId,
@@ -89,21 +115,21 @@ export class TemplateService {
 
   async delete(workspaceId: string, templateId: string): Promise<void> {
     await this.templateRepo.deleteTemplate(templateId, workspaceId);
+    await this.attachmentQueue.add(
+      QueueJob.DELETE_TEMPLATE_ATTACHMENTS,
+      { templateId },
+      {
+        jobId: `delete-template-attachments-${templateId}`,
+        attempts: 3,
+        backoff: { type: 'exponential', delay: 5000 },
+      },
+    );
   }
 
   /**
-   * Instantiate a real page from a template's stored content. Reuses
-   * PageService.create() so the new page gets a freshly generated ydoc,
-   * textContent, slug, position and page watchers — exactly like a normal
-   * page create (never touches the collaboration/persistence path).
-   *
-   * Attachment note: the template editor cannot upload attachments (every
-   * editor upload path bails without an `editor.storage.pageId`, which the
-   * template editor never sets), so templates hold no managed attachment rows
-   * to remap here. The one way an attachment *node* can reach a template is by
-   * pasting it from an existing page; such a page created from the template
-   * would share that pre-existing attachment reference. This is an accepted v1
-   * limitation (see PR notes) rather than a silent shared-attachment page.
+   * Instantiates a page from the template through PageService.create(), so the
+   * page gets a fresh ydoc like any created page. The template's files are
+   * copied to the page under new ids.
    */
   async use(
     userId: string,
@@ -111,13 +137,84 @@ export class TemplateService {
     template: Template,
     dto: UseTemplateDto,
   ): Promise<Page> {
-    return this.pageService.create(userId, workspaceId, {
+    const filled = await this.fill(template, dto);
+    const page = await this.pageService.create(userId, workspaceId, {
       title: template.title ?? undefined,
       icon: template.icon ?? undefined,
       spaceId: dto.spaceId,
       parentPageId: dto.parentPageId,
-      content: (template.content as object) ?? undefined,
+      content: filled.content ?? undefined,
       format: 'json',
     });
+    await this.attachmentService.copyAttachmentsToPage(
+      filled.attachments,
+      filled.idMap,
+      page,
+      userId,
+    );
+    return page;
+  }
+
+  /**
+   * Returns the filled template for the client to insert into the open page's
+   * collaborative editor; the page's document is never written here. The
+   * template's files are copied to the page first, so the returned content
+   * already points at the page's own copies.
+   */
+  async apply(
+    userId: string,
+    template: Template,
+    page: Pick<Page, 'id' | 'spaceId'>,
+    dto: ApplyTemplateDto,
+  ): Promise<Template> {
+    const filled = await this.fill(template, dto);
+    await this.attachmentService.copyAttachmentsToPage(
+      filled.attachments,
+      filled.idMap,
+      page,
+      userId,
+    );
+    return { ...template, content: filled.content };
+  }
+
+  private async fill(
+    template: Template,
+    dto: { variableValues?: unknown; templateUpdatedAt?: string },
+  ): Promise<FilledTemplate> {
+    if (
+      dto.templateUpdatedAt !== undefined &&
+      new Date(dto.templateUpdatedAt).getTime() !==
+        new Date(template.updatedAt).getTime()
+    ) {
+      throw new ConflictException(
+        'Reopen the template to fill in its current variables.',
+      );
+    }
+
+    const content = substituteTemplateVariables(
+      template.content as any,
+      dto.variableValues,
+    );
+    if (!content) {
+      return { content, attachments: [], idMap: new Map() };
+    }
+
+    // Only the files the content shows, so older diagram revisions stay behind.
+    const referenced = new Set<string>(getAttachmentIds(content));
+    const attachments = referenced.size
+      ? (await this.attachmentRepo.findByTemplateId(template.id)).filter(
+          (attachment) => referenced.has(attachment.id),
+        )
+      : [];
+    if (!attachments.length) {
+      return { content, attachments, idMap: new Map() };
+    }
+
+    const idMap = new Map(attachments.map((a) => [a.id, uuid7()]));
+    return {
+      content: replaceAttachmentIds(content, idMap),
+      attachments,
+      idMap,
+    };
   }
 }
