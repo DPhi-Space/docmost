@@ -55,12 +55,13 @@ On top of the `v0.98.1` base:
   turned on `navigator.onLine`, which reports `true` with no network at all whenever a VPN
   interface is up, so offline editing did not work on a real deployment. See **Detecting offline**
   below. Zero `apps/server/` changes.
-- `feat(offline): attachment upload outbox (#21)` — pasted/dropped media while the server is
-  unreachable, replayed through the #20 manager; plus self-hosted Excalidraw fonts and
-  `navigator.storage.persist()`. See **Attachment upload outbox** below. **The Excalidraw half is
-  currently unwired** on this base and needs re-porting onto upstream's diagram versions. Zero
-  `apps/server/` changes; the call-site delta is `editor-paste-handler.tsx`, importing one
-  `features/offline` module.
+- `feat(offline): attachment upload outbox (#21)` — Excalidraw saves and pasted/dropped media
+  while the server is unreachable, replayed through the #20 manager; plus self-hosted Excalidraw
+  fonts and `navigator.storage.persist()`. See **Attachment upload outbox** below. On v0.98.1 the
+  Excalidraw half was re-ported onto upstream's diagram versions (`feat(offline): queue Excalidraw
+  saves as diagram versions while offline`). Zero `apps/server/` changes; the call-site delta is
+  `editor-paste-handler.tsx`, `use-diagram-draft.tsx` and `use-diagram-editor.ts`, each importing
+  one `features/offline` module.
 - `spike: vim keybindings (#26)` — client-only modal editing in the page editor, off by default
   behind a user preference (see **Vim keybindings** below). Server delta is one DTO field and one
   `updatePreference` branch.
@@ -68,10 +69,6 @@ On top of the `v0.98.1` base:
   (`core/personal-space`), letting a MEMBER own exactly one space (see **Personal spaces** below).
   Unlocks `Feature.PERSONAL_SPACES` in `FORK_ENABLED_FEATURES`. No client changes, no schema
   changes, no permission-model changes.
-- `fix(drawio): …` / `fix(excalidraw): report save failures and repair dangling attachment ids` —
-  upstream v0.98 rewrote diagram editing, so the menu changes are gone; only
-  `features/attachments/attachment-repair.ts` survives, used by the unwired Excalidraw outbox
-  path, and the server messages it matches no longer exist. See **Diagram attachments** below.
 - `fix(mcp): keep the native MCP server on @modelcontextprotocol/sdk v1` — see **MCP write
   surface** below.
 - `fix(offline): stop a tokenless provider's queued Close from closing the authenticated
@@ -82,8 +79,9 @@ On top of the `v0.98.1` base:
 - other commits not mentioned here
 
 Dropped in the v0.98.1 rebase because upstream now covers them: native comment resolution
-(upstream moved `POST /comments/resolve` into core in v0.98.0) and the destroyed-title-editor fix
-(upstream rewrote `saveTitle`).
+(upstream moved `POST /comments/resolve` into core in v0.98.0), the destroyed-title-editor fix
+(upstream rewrote `saveTitle`) and the diagram save-failure / dangling-attachment repairs (see
+**Diagram attachments** below).
 
 With the documented exception of #19/#20 and the `@hocuspocus/provider` patch, none of these
 touch the collaboration/persistence/page-load path — that's what keeps upstream adoption
@@ -96,9 +94,10 @@ server `core/attachment/services/diagram-draft.service.ts`): a save publishes a 
 diagram version** (a new attachment id, `uploadFile(file, uploadTarget, { type,
 previousAttachmentId, publishId })`) instead of overwriting in place, pasted diagrams are
 re-uploaded as their own copy, failed saves are reported, and a failed scene load refuses to open
-the editor ("Could not load diagram"). The fork's save-failure and dangling-id repairs in
-`drawio-menu.tsx` / `excalidraw-menu.tsx` were therefore dropped; the server messages they matched
-(`Existing attachment to overwrite not found`, `File attachment does not match`) no longer exist.
+the editor ("Could not load diagram"). The fork's save-failure and dangling-id repairs
+(`drawio-menu.tsx`, `excalidraw-menu.tsx`, `attachment-repair.ts`) were therefore deleted: an
+attachment is never overwritten, so the overwrite 404/400 they repaired cannot occur, and an
+Excalidraw placeholder whose outbox record is lost now publishes as a new diagram.
 
 Still true and not fixed here: **copying a page to another space** mints a new attachment id for
 every diagram, rewrites the node, then copies the files in a best-effort loop whose failures only
@@ -172,25 +171,21 @@ lines in a repo where the lockfile is load-bearing. The replacement adds **zero 
   (required, fetched during `install`: entry + its static import closure + their CSS + woff2
   fonts + icons + `manifest.json`) and `optional` (best effort, warmed after activation: the
   diagram renderers, Excalidraw's Latin fonts). Splitting the two is the whole point: a flaky
-  network must not be able to prevent activation. Measured on v0.98.1 (`vite build`): **134 core
-  (3.27 MB) / 34 optional (8.30 MB)**.
+  network must not be able to prevent activation. Measured on v0.98.1 (`vite build`): **133 core
+  (3.43 MB) / 88 optional (9.39 MB)**.
 
   Selection is by **module id**, never by file name, because rolldown emits opaque hashed chunks.
   `OPTIONAL_MODULE_MARKERS` names the libraries **and our own lazy wrapper chunks**
   (`code-block/mermaid-view`, `code-block/d2-view`). The wrappers are what the app actually
   imports; caching a library without its wrapper fails offline with `Failed to fetch dynamically
-  imported module`. Do **not** replace this with a reverse walk of the import graph: shared vendor
-  chunks sweep in unrelated lazy features (measured on v0.97.0: 56 entries → 122, dragging in
-  Excalidraw and all of its locale chunks). `unmatchedOptionalMarkers()` makes the build **warn**
-  when a marker matches nothing.
-
-  ⚠️ **Open on v0.98.1: mermaid.** Upstream now renders mermaid with the `pele` library
-  (`mermaid-view.tsx` imports `pele/lazy`, which loads one chunk per diagram type with dynamic
-  `import()`), and the `mermaid` package is gone. The `/node_modules/mermaid/` marker therefore
-  matches nothing and every build warns about it; `pele` is not a marker, so its per-type chunks
-  are only runtime-cached after first use, and a mermaid diagram type never rendered online will
-  not render offline. Replacing the marker with `/node_modules/pele/` has not been done or
-  measured.
+  imported module`. Since v0.98 mermaid blocks render through `pele/lazy` (one chunk per diagram
+  type), so the library marker is `/node_modules/pele/dist/esm/`, **not** a bare
+  `/node_modules/pele/`: Excalidraw's mermaid converter bundles its own `pele` through the main
+  entry (`pele/dist/pele.js`), and a bare marker would sweep that converter chunk in too. Do
+  **not** replace this with a reverse walk of the import graph, for the same reason in general:
+  diagram libraries share modules with unrelated lazy features, so walking backwards drags those
+  in (measured on v0.97.0: 56 entries → 122, all of Excalidraw and its locale chunks).
+  `unmatchedOptionalMarkers()` makes the build **warn** when a marker matches nothing.
 - `build/service-worker-plugin.ts` — the Vite plugin. Classifies in `generateBundle`, then in
   `closeBundle` runs a second isolated Vite build that compiles `sw/sw.ts` into a classic IIFE.
 - `sw/routes.ts`, `sw/cache-policy.ts` — pure decision logic, unit tested (a service worker
@@ -372,8 +367,14 @@ wrapped, never replaced. Three new dependencies (`@tanstack/react-query-persist-
   4. **The readers refuse on their own account.** `offlineDataIsOurs()` starts false; the edit
      gate (via `useOfflineDataOwnerId`) and the resync manager both require it.
   The login-page notice (`unsynced-recovery-notice.tsx`) names the registry's pages (blocked and
-  legacy entries) and the queued-uploads count; pages whose only pending work is journal drafts
-  are not listed, and with neither the notice is not shown. The notice is an announcement only —
+  legacy entries) and the queued-uploads count. With the switch on, pages with readable drafts in
+  the owner's `page.<id>.user.<uid>` journals are merged in (unreadable journals are not
+  counted). The fork's own notice is written right after the cleanup; the journal pages are added
+  by a later compare-and-set rewrite, so a slow listing never delays it or revives a notice
+  dropped meanwhile. Journal pages carry no title and show as "Untitled". With nothing to name the
+  notice is not shown. An explicit logout drops it (`clearOfflineData()`), and a logout whose own
+  server call answers 401 no longer runs the expiry path behind it
+  (`isExplicitLogoutInProgress` in `logout-exit.ts`). The notice is an announcement only —
   **never a trigger for anything**. An **unreadable registry preserves everything** rather than
   reading as "nothing is pending".
 - **`clearOfflineData()` itself** stops persistence *first* so a throttled write cannot restore
@@ -498,11 +499,13 @@ the editor, which is why it counts as collaboration-adjacent.
 - **Which pages to push is read from upstream's journals** (`draft-journals.ts`,
   `listPagesWithDrafts`): every `page.<id>.user.<uid>` database of the *verified* user whose
   `custom` store holds a draft key. Opens are read-only. Without `indexedDB.databases()` (Firefox
-  before 126) it probes `page.<id>.user.<uid>` for the page ids in the query cache, which can
-  create an empty journal shell in upstream's layout. Boot, `online` and manual passes scan
-  every journal; periodic passes use the registry plus the last scan. ⚠️ `draft-journals.ts`
-  mirrors upstream's journal layout (store names, draft keys, the `unsaved-page-update:*`
-  localStorage backups) and **must be re-checked whenever `page-draft-cache.ts` changes**.
+  before 126) it probes `page.<id>.user.<uid>` for the page ids in the query cache. The probe
+  never creates a database (`openExisting(…, false)`); some engines may keep an empty version-0
+  entry behind, which upstream's open upgrades normally (unverified in real browsers). Boot,
+  `online` and manual passes scan every journal; periodic passes use the registry plus the last
+  scan. ⚠️ `draft-journals.ts` mirrors upstream's journal layout (store names, draft keys, the
+  `unsaved-page-update:*` localStorage backups) and **must be re-checked whenever
+  `page-draft-cache.ts` changes**.
 - **The push goes through a real `PageDraftCache`** on a **private socket**, wired exactly like
   the editor's room (`resync-session.ts`: cache → `PageCollabSocket` → provider, `bindRoom`, the
   `authenticated` / `disconnected` / `incoming` events), so drafts are removed only when the
@@ -558,53 +561,91 @@ Known limitations:
 - A page whose lock is lifted while the tab sits idle is not re-attempted until the next
   trigger pass; titles are REST-only and not pushed.
 
-### Attachment upload outbox (issue #21) — media offline; Excalidraw unported
+### Attachment upload outbox (issue #21) — Excalidraw & media offline
 
 Phase 4, **opt-in behind the same `docmost.offline-editing` switch**. Attachments never touch the
-CRDT: a pasted image is a REST upload the node then references. So offline attachment work is an
-*outbox*: `upload-outbox.ts`, its own IndexedDB database (`docmost-offline-outbox`), holding the
-blob plus enough to replay the upload and repair the document afterwards, keyed by **the
-attachment id the document points at**.
+CRDT: an Excalidraw drawing is one SVG published over REST, a pasted image is a REST upload the
+node then references. So offline attachment work is an *outbox*: `upload-outbox.ts`, its own
+IndexedDB database (`docmost-offline-outbox`), holding the blob plus enough to replay the upload
+and repair the document afterwards, keyed by **the attachment id the document points at**.
 
-⚠️ **The Excalidraw half needs re-porting.** v0.98 removed in-place attachment overwrite:
-`uploadFile(file, uploadTarget, { type, previousAttachmentId, publishId })` publishes a **new
-diagram version** with a new attachment id (see **Diagram attachments**). The Excalidraw call
-sites were dropped in the rebase, so `saveExcalidrawOrQueue` (`offline-uploads.ts`) is called
-from no editor component: an offline Excalidraw save behaves as upstream. The function, its
-`attachment-repair.ts` repair and the `overwrite` replay mode are still in the tree, adapted only
-to compile against the new `uploadFile` signature. They are not correct for versions — an
-`overwrite` record left over from v0.97 replays as a new version the node does not point to, and
-is then deleted. The 2 failing tests in `offline-uploads.test.ts` assert the old
-`uploadFile(file, pageId)` signature and belong to this re-port.
+⚠️ **The Excalidraw conflict caveat.** v0.98 never overwrites an attachment: every save publishes
+a new diagram version (see **Diagram attachments**), and an offline save replays as one too. What
+remains is a **silent conflict** when a collaborator publishes the same diagram meanwhile: Yjs
+keeps one set of node attrs, so the block shows one of the two versions and the other survives
+only in the diagram's history; if the collaborator's change removed or re-pointed the block, the
+replay's node-gone verdict is only logged. No merge, no prompt.
 
-**What works: media paste/drop.** `handlePaste` / `handleFileDrop` (`editor-paste-handler.tsx`,
-one import from the `offline-uploads.ts` barrel) call `queueMediaFilesOffline` at the top of
-their file branches, **only for page upload targets** (templates have no offline path). It
-answers `false` — do the upstream thing — in every non-queueing session; otherwise it enqueues
-each file and inserts a pending node. The attr shapes for the node types live in one module
-(`pending-media.ts`), transcribed from the upstream upload pipeline.
+**Call sites, one import each** (`offline-uploads.ts` is the barrel, like `offline-editing.ts`):
+
+- `use-diagram-draft.tsx` (upstream): `publishDiagramOrQueue` instead of `uploadFile` in
+  `publish`, `publishedDiagramSrc(attachment)` instead of the hand-built `src`,
+  `useHoldDiagramRewrites(session.previousAttachmentId)`, and `autosave` also returns early when
+  `diagramDraftsUnreachable(type)`.
+- `use-diagram-editor.ts` (upstream): the server draft read on open is skipped when
+  `diagramDraftsUnreachable(type)`.
+- `editor-paste-handler.tsx` (upstream): `handlePaste` / `handleFileDrop` call
+  `queueMediaFilesOffline` at the top of their file branches, **only for page upload targets**
+  (templates have no offline path). It answers `false` — do the upstream thing — in every
+  non-queueing session; otherwise it enqueues each file and inserts a pending node. The attr
+  shapes live in one module (`pending-media.ts`), transcribed from the upstream upload pipeline.
+
+**`publishDiagramOrQueue`** is upstream's `uploadFile` for everything but an Excalidraw publish to
+a page. `diagramDraftsUnreachable` is true for Excalidraw while saves are queued: upstream's
+server-side draft read and autosave would only fail. With the switch on and the server
+unreachable — or on a *transport* failure in an apparently-online session, since the reachability
+verdict lags the first dropped request — the SVG is queued; a server *answer* is always rethrown.
+
+- **Which key.** The record is keyed by the block's own attachment id, so the node keeps it and
+  collaborators keep seeing that version until the replay re-points it. A **placeholder** id is
+  used instead for a new diagram, a block whose id other nodes on the same page share (copies keep
+  one id) or that cannot be counted (`countNodesOnOpenPage`), and a node whose record belongs to
+  another page (the block was copied): only the edited block is re-pointed.
+- **The `?t=` src.** The queued result keeps the id, so `publishedDiagramSrc` adds a fresh `?t=`
+  to make the node view reload the image through the service worker, which matches outbox records
+  by id, never by query string. A published version gets upstream's plain URL.
+- **The predecessor** (`publishedPredecessor`) is the record's uploaded version, else the version
+  it was saved from, else — for a leftover v0.97 `overwrite` record — its key. It is never a
+  placeholder; a placeholder whose record is gone publishes as a new diagram. This lookup also
+  runs with the switch off for a placeholder id.
+- **A stable `publishId`** comes from the modal session and is stored on the record; a legacy
+  record gets one persisted before its first upload (`ensurePublishId`). The server dedupes on it
+  (scoped to author, page, type and predecessor), so a retry after a lost response returns the
+  version already landed.
+- **An unsent blob is never overwritten.** A re-save over a `pending` record first moves the old
+  blob to a fresh key as a **replay-only** copy (`preserveAsReplayOnly`), queued before the new
+  save; it lands as a history version and is deleted. A save that arrives while the previous blob
+  is uploading stays pending and continues from the version that just landed
+  (`markUploadUploaded`).
 
 **The pending-URL trick.** A queued upload's node carries `src = /api/files/<id>/<fileName>`, a
-*real-shaped* attachment URL whose id is a client-generated placeholder UUID. The service
-worker's `api-file` route consults the outbox **before the network** (`sw/outbox-serving.ts`) and
-answers those URLs from the queued blob (`x-docmost-sw-outbox: 1`), so a pending node renders
-offline, after reload, and online before the replay lands, with no change to any upstream node
-view. Cost: with no service worker (dev server) a pending node is a broken image until replay.
+*real-shaped* attachment URL. The service worker's `api-file` route consults the outbox **before
+the network** (`sw/outbox-serving.ts`) and answers from the queued blob (`x-docmost-sw-outbox:
+1`), so a pending node renders offline, after reload and online before the replay lands, with no
+change to any upstream node view — and reopening a queued diagram loads the queued drawing, not
+the server's. Version URLs are immutable, so nothing in the SW files cache needs purging. Cost:
+with no service worker (dev server) a pending node is a broken image until replay.
 
 **Replay rides the #20 manager** (`upload-replay.ts`, after the page loop): same lock, triggers,
 backoff and ownership gates, and the same blocked-on-trigger / skip-on-periodic rule. No
 open-page exclusion — an upload is REST and touches no provider. 403/404 → `no-access`, other 4xx
 → `rejected` (both kept and listed in the review modal **with a Download affordance**, because
 the blob is the only copy); transport/5xx → retry; 401 → retry (the session-expiry path
-preserves the outbox). Each record is re-read at upload time, and `markUploadUploaded`'s `asOf`
-check keeps a blob re-queued mid-upload pending. The queue is published on an offline boot too,
-so a reload while offline still shows "N uploads waiting for connection".
+preserves the outbox). Each record is re-read at upload time. The queue is published on an
+offline boot too, so a reload while offline still shows "N uploads waiting for connection".
 
-**Rewrites are deferred, never done in an ephemeral provider.** A successful `create` upload
-rewrites the node attrs through the page's **live editor** (`pageEditorAtom`, published
-upstream); if the page is not open, the record stays `uploaded` (the worker keeps rendering it)
-and `pending-node-rewrite.ts` settles it on the next page open in this tab. Until then **other
-clients see the placeholder URL as a broken attachment**.
+**Rewrites are deferred, never done in an ephemeral provider.** After an upload the node is
+re-pointed through the page's **live editor** (`pageEditorAtom`, published upstream); otherwise
+the record stays `uploaded` (the worker keeps rendering it) and `pending-node-rewrite.ts` settles
+it on a later pass or page open in this tab. Leftover v0.97 records are rewritten like the rest.
+Rewrites wait until the offline data is proven ours (records are keyed by real ids, so a previous
+user's record could re-point this user's node) and while that diagram's modal is open in this tab
+(`holdDiagramSession`: upstream's Save & Exit refuses once the node's id moved). **Node-gone**
+deletes the only renderer of the URL, so it is believed only in an editable editor for that page,
+past its initial-empty state, with no unconfirmed journal drafts or legacy registry entry for the
+page, and it is logged. A settle deletes the record only if it is still the same upload
+(`deleteSettledUpload`), so a newer save from another tab survives. Until the rewrite **other
+clients see a placeholder URL as a broken attachment**, for a new offline diagram as for media.
 
 **Session expiry preserves the outbox** under the provable-ownership rules of #18, and reconcile's
 unstamped branch consults it as well as the registry.
@@ -620,24 +661,41 @@ switch is turned on and on every boot with it on — **never with it off**, beca
 with a permission prompt. Advisory only; it protects against eviction under storage pressure, not
 against clearing site data.
 
-Known limitations: a queued **video** does not preview while pending (browsers fetch `<video>`
-with `Range`, which the worker never intercepts); an `uploaded` create-record whose page is never
-reopened in this tab keeps its blob until logout; no per-node "pending" badge; and cutting a
+Known limitations. Media: a queued **video** does not preview while pending (browsers fetch
+`<video>` with `Range`, which the worker never intercepts); an `uploaded` record whose page is
+never reopened in this tab keeps its blob until logout; no per-node "pending" badge; and cutting a
 pending node and pasting it on another page leaves the record's `pageId` on the original page, so
-reopening that page reads "node gone" and deletes the record.
+reopening that page reads "node gone" and deletes the record. Excalidraw (**not browser-verified
+yet**):
+- after an offline publish the server still holds stale drafts, and upstream's `discardCheckpoint`
+  fails with a toast; on reconnect autosave can answer 409 "Autosave paused";
+- when the publish fails, upstream's error path tries `saveDraft`, whose own failure can mask the
+  real error;
+- the rewrite hold is per tab;
+- a transport reroute followed by a re-save can produce one duplicate version;
+- a direct online save leaves an existing pending record in place, which later lands as an extra
+  history version;
+- a blocked record that is re-saved keeps a blocked replay-only copy, still offered for Download;
+- placeholders are recognised as uuid4 (`isPlaceholderAttachmentId`); real attachment ids are
+  uuid4 only on pre-v0.2 databases.
 
 **Upload outbox repro** (switch on, page previously synced):
 
-1. Offline, paste an image and drag-drop a PDF: both render immediately and survive a reload
+1. Offline, open an existing Excalidraw diagram, draw, **Save & Exit**: the modal closes, a blue
+   "saved on this device" notification appears and the preview shows the new drawing. Reopen it
+   offline: it loads the new drawing. Save again, and draw a new diagram too.
+2. Offline, paste an image and drag-drop a PDF: both render immediately and survive a reload
    while still offline; Network shows `/api/files/<uuid>/...` answered with
    `x-docmost-sw-outbox: 1`. Reload: the "N uploads waiting for connection" pill reappears.
-2. Reconnect: `[docmost] offline uploads: … queued upload(s) to push` in the console, and the
-   nodes now point at real attachment ids.
-3. Lock the page (or permanently delete it) from another account before reconnecting: the review
-   modal lists the file with a working **Download**, and nothing is discarded.
-4. Log out while offline with a queued upload: the app reaches the login page and every offline
+3. Reconnect: `[docmost] offline uploads: … queued upload(s) to push` in the console, and the
+   nodes now point at real attachment ids. The existing diagram's history gains **one version per
+   offline save**, and the new diagram gets its own attachment.
+4. Lock the page (or permanently delete it) from another account before reconnecting: the review
+   modal lists the files with a working **Download**, and nothing is discarded.
+5. Log out while offline with a queued upload: the app reaches the login page and every offline
    store is erased.
-5. Switch off ⇒ paste offline does nothing, exactly as upstream.
+6. Switch off ⇒ an offline Excalidraw save fails with the modal left open and paste does nothing,
+   exactly as upstream.
 
 ### Detecting offline (`reachability.ts`) — ⚠️ `navigator.onLine` is not it
 
@@ -1064,9 +1122,10 @@ docker compose -f docker-compose.local.yml up -d    # app on http://localhost:30
 which older Node rejects (`bad option`), so the suite hangs or fails on an older host. Run them
 under Node 26, the image's version — e.g. a `node:26` container with the repo mounted
 read-only, copied in without `node_modules`, then `pnpm install --frozen-lockfile`, build
-`@docmost/editor-ext`, `cd apps/client && npx vitest run`. Expected on this base: **2 failures**,
-both in `features/offline/offline-uploads.test.ts` (the old `uploadFile` signature; they belong
-to the pending Excalidraw outbox re-port).
+`@docmost/editor-ext`, `cd apps/client && npx vitest run`. Before the Excalidraw outbox re-port
+this base had **2 failures**, both in `features/offline/offline-uploads.test.ts` (the old
+`uploadFile` signature); the re-port rewrote that file, and the full-suite count has not been
+re-measured since.
 
 **Data-loss reproduction** (must NOT lose content): create two pages with distinct content
 (e.g. a D2 block and an Excalidraw diagram), switch rapidly back and forth many times, then
@@ -1088,7 +1147,7 @@ grep -oh '0\.98\.1+[A-Za-z0-9]*' apps/client/dist/assets/*.js | head -1
 Then, in a browser against the running container:
 1. Load the app, DevTools → Application → Service Workers: `sw.js` is activated and running.
    Cache Storage shows `docmost-offline-precache-<version>-<hash>` at the core count immediately
-   (134 by the v0.98.1 build output), growing to core + optional (168) as the best-effort
+   (133 by the v0.98.1 build output), growing to core + optional (221) as the best-effort
    warm-up finishes. No `.html` entry may ever appear.
 2. `curl -I http://localhost:3000/sw.js` → `content-type: application/javascript` (**not**
    `text/html`) and `cache-control: public, max-age=0` + `ETag`. A `text/html` here means
@@ -1109,8 +1168,7 @@ Then, in a browser against the running container:
 Since #18 the offline diagram criterion can be checked by hand: open a page with a mermaid block
 and one with a D2 block while online, go offline, reload, and reopen them. Both previews must
 render with nothing fetched from the network. Re-do this if you change the precache
-classification. On v0.98.1 expect mermaid to fail this for any diagram type not rendered online
-first (see the `pele` note under **Offline/PWA**).
+classification.
 
 **Offline editing repro** (#19/#20; run the data-loss reproduction above **twice**, once with
 the switch on and once off — the switch must make no difference to it):
