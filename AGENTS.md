@@ -332,6 +332,19 @@ wrapped, never replaced. Three new dependencies (`@tanstack/react-query-persist-
   logs out — upstream's own behaviour. What keeps them out of another account's session is the
   collab token's `sub` check online (`auth-query.tsx`, upstream) and the owner-id comparison in
   the offline edit gate; the ownership rules below are defence in depth.
+  **The 401 cleanup must survive its own redirect.** `redirectToLogin` navigates at once, and
+  `/login` used to restore the persisted cache — `currentUser` included — so upstream's
+  `useRedirectIfAuthenticated` bounced straight back to the page: an endless ~2/s reload loop
+  in which the cleanup never finished (seen in a browser on v0.98.1; v0.97 had the same shape).
+  `beginSessionExpiry` therefore writes `docmost.offline.session-expiry-pending` synchronously
+  before navigating; while it is set the persister restores nothing and the next boot resumes
+  the cleanup (`resumeSessionExpiry`, which leaves cache persistence on). The marker is removed
+  only when a run completes, or on a server-confirmed authenticated boot, and ownership
+  reconcile waits for any run in flight. Pages with drafts in the owner's journals count as
+  preserved work: the owner hint is kept and stamped, so the login page's own `/users/me` 401
+  re-announces them instead of erasing the notice. To test this, rotate `APP_SECRET`: merely
+  deleting `user_sessions` leaves the collab token valid, the editor pushes its drafts before
+  the 401, and correctly nothing is announced.
   **The explicit logout's client-side exit is unstoppable** (`logout-exit.ts`): logging out
   while the server is unreachable used to reject on the transport error, run no cleanup and
   wedge the app. The server call is now best-effort; `clearOfflineData()` and the navigation to
