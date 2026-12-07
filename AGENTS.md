@@ -1103,7 +1103,8 @@ needed four things the v0.97-era module lacked (`/templates/apply`, variable val
 - **Variables are substituted server-side** (`template-variables.ts`), never added to the page
   schema (the collab schema would turn them into their names). `variableValues` is keyed by the id
   of the variable's *first occurrence*, as the client form sends it; blank ⇒ the variable's name,
-  multiline ⇒ `hardBreak`s, select values must be an option, 1,000,000 inserted characters max. A
+  multiline ⇒ `hardBreak`s, select values must be an option, 1,000,000 inserted characters and
+  10,000 inserted nodes max. A
   `templateUpdatedAt` that differs from the template answers 409.
 - **Template files are copied, never shared.** Use/apply copy only the files the content
   references (`findByTemplateId` ∩ `getAttachmentIds`) under new ids and rewrite the content
@@ -1130,6 +1131,8 @@ no space DOCX), serialized by upstream's vendored `pageNodeToDocxBuffer`
 (`packages/editor-ext/src/lib/prosemirror-docx`). Same gates as `pages/export`. Images embed only
 attachments `resolveAccessibleAttachments` allows (same space, owning page readable); any other
 `src`, external URLs included, is skipped and never fetched.
+Each attachment is read once per export; an image over 10 MB (by `file_size`) is skipped unread,
+and images stop embedding once 50 MB is embedded (docx hashes each image in a JS array).
 
 ## Access overview (`core/access-overview`)
 
